@@ -1,0 +1,13 @@
+{
+  "name": "bear-fast-root",
+  "private": true,
+  "scripts": {
+    "install:app": "npm --prefix \"./bear fast\" install",
+    "install:functions": "npm --prefix \"./bear fast/functions\" install",
+    "postinstall": "npm run install:app",
+    "dev": "npm --prefix \"./bear fast\" run dev",
+    "build": "npm --prefix \"./bear fast\" run build",
+    "preview": "npm --prefix \"./bear fast\" run preview",
+    "lint": "npm --prefix \"./bear fast\" run lint"
+  }
+}
