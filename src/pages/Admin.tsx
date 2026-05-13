@@ -1,17 +1,29 @@
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import QRCode from 'qrcode';
+import React, {
+  startTransition,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import {
   Booking,
   BookingStatusKey,
   STATUS_OPTIONS,
+  clearPayoutRequestFromBookings,
+  deleteBookingsByTrackingIds,
   formatDate,
   formatTime,
+  getBookingOfficeCity,
   isCodBooking,
+  markPayoutPaidForBookings,
   deleteAllBookings,
   subscribeBookings,
+  subscribeBookingsByOfficeCity,
+  updateBookingStatus,
   updateBookingAssignment
 } from '../utils/bookingStore';
 import {
@@ -19,6 +31,7 @@ import {
   RiderStatus,
   clearRiders,
   subscribeRiders,
+  subscribeRidersByCity,
   updateRiderStatus
 } from '../utils/riderStore';
 import {
@@ -29,6 +42,7 @@ import {
   adjustCodAccountWallet,
   clearCodAccounts,
   subscribeCodAccounts,
+  subscribeCodAccountsByCity,
   updateCodAccountStatus
 } from '../utils/codAccountStore';
 import {
@@ -38,10 +52,36 @@ import {
   updateFundRequestStatus
 } from '../utils/fundRequestStore';
 import {
+  PayoutRequest,
+  subscribePayoutRequests,
+  updatePayoutRequestStatus
+} from '../utils/payoutRequestStore';
+import {
   MerchantFeedback,
   subscribeMerchantFeedback
 } from '../utils/merchantFeedbackStore';
+import {
+  FranchiseApplication,
+  subscribeFranchiseApplications,
+  updateFranchiseStatus
+} from '../utils/franchiseStore';
 import { auth } from '../lib/firebase';
+import {
+  AdminPortalAccess,
+  EMPTY_ADMIN_PORTAL_ACCESS,
+  loadAdminPortalAccess
+} from '../utils/adminAuth';
+import {
+  PortalCredentialDoc,
+  PortalRole,
+  normalizePortalCity,
+  normalizePortalEmail,
+  subscribePortalCredentials
+} from '../utils/portalCredentialsStore';
+import {
+  ACCOUNTANT_PORTAL_DEFAULT_CREDENTIALS,
+  isOfficialAccountantPortalEmail
+} from '../utils/accountantPortalAllowlist';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -66,10 +106,19 @@ import {
   Trash2,
   Truck,
   UserCircle2,
+  UserPlus,
   Users,
   Wallet,
-  XCircle
+  XCircle,
+  Package,
+  ChevronDown,
+  TrendingUp,
+  DollarSign,
+  Activity,
+  IndianRupee,
+  Weight
 } from 'lucide-react';
+import LocalDeliveryBookings from './shared/LocalDeliveryBookings';
 
 const PUNJAB_CITIES = [
   'lahore',
@@ -154,6 +203,22 @@ const buildEmptyStatusCounts = () =>
     {} as Record<BookingStatusKey, number>
   );
 
+const EMPTY_BOOKINGS: Booking[] = [];
+const EMPTY_RIDERS: RiderApplication[] = [];
+const EMPTY_COD_ACCOUNTS: CodAccountRequest[] = [];
+const EMPTY_FUND_REQUESTS: FundRequest[] = [];
+const EMPTY_PAYOUT_REQUESTS: PayoutRequest[] = [];
+const EMPTY_COMPLAINTS: MerchantFeedback[] = [];
+
+let qrCodeModulePromise: Promise<typeof import('qrcode')> | null = null;
+
+const getQRCodeModule = async () => {
+  if (!qrCodeModulePromise) {
+    qrCodeModulePromise = import('qrcode');
+  }
+  return qrCodeModulePromise;
+};
+
 export function Admin() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -163,12 +228,15 @@ export function Admin() {
   const [copiedId, setCopiedId] = useState<string>('');
   const [activePanel, setActivePanel] = useState<
     | 'bookings'
+    | 'local-delivery'
     | 'cod'
     | 'slips'
     | 'complaints'
     | 'riders'
     | 'receipts'
     | 'rider-history'
+    | 'franchise'
+    | 'security'
   >('cod');
   const [codAccounts, setCodAccounts] = useState<CodAccountRequest[]>([]);
   const [codStatusFilter, setCodStatusFilter] = useState<string>('all');
@@ -196,7 +264,14 @@ export function Admin() {
   >('all');
   const [riders, setRiders] = useState<RiderApplication[]>([]);
   const [fundRequests, setFundRequests] = useState<FundRequest[]>([]);
+  const [payoutRequests, setPayoutRequests] = useState<PayoutRequest[]>([]);
   const [complaints, setComplaints] = useState<MerchantFeedback[]>([]);
+  const [franchiseApplications, setFranchiseApplications] = useState<FranchiseApplication[]>([]);
+  const [franchiseStatusFilter, setFranchiseStatusFilter] = useState<string>('all');
+  const [franchiseCityFilter, setFranchiseCityFilter] = useState<string>('all');
+  const [franchiseQuery, setFranchiseQuery] = useState('');
+  const [franchiseLoadError, setFranchiseLoadError] = useState('');
+  const [expandedFranchiseId, setExpandedFranchiseId] = useState<string | null>(null);
   const [manualTransactions, setManualTransactions] = useState<
     Record<
       string,
@@ -216,13 +291,16 @@ export function Admin() {
   const [bookingsLoadError, setBookingsLoadError] = useState('');
   const [codAccountsLoadError, setCodAccountsLoadError] = useState('');
   const [fundRequestsLoadError, setFundRequestsLoadError] = useState('');
+  const [payoutRequestsLoadError, setPayoutRequestsLoadError] = useState('');
   const [complaintsLoadError, setComplaintsLoadError] = useState('');
   const [ridersLoadError, setRidersLoadError] = useState('');
   const [actionError, setActionError] = useState('');
+  const [isDeletingMerchantParcels, setIsDeletingMerchantParcels] =
+    useState(false);
   const [liveNotifications, setLiveNotifications] = useState<
     {
       id: string;
-      type: 'booking' | 'fund';
+      type: 'booking' | 'fund' | 'payout';
       title: string;
       detail: string;
       accountId?: string;
@@ -247,17 +325,142 @@ export function Admin() {
   >({});
   const bookingIdsRef = useRef<Set<string>>(new Set());
   const fundIdsRef = useRef<Set<string>>(new Set());
+  const payoutIdsRef = useRef<Set<string>>(new Set());
   const bookingsInitializedRef = useRef(false);
   const fundsInitializedRef = useRef(false);
+  const payoutsInitializedRef = useRef(false);
   const dismissedNotificationsRef = useRef<Set<string>>(new Set());
-  const [authReady, setAuthReady] = useState(false);
-  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(() => !!auth.currentUser);
+  const [authUser, setAuthUser] = useState<User | null>(() => auth.currentUser);
+  const [portalAccess, setPortalAccess] = useState<AdminPortalAccess>(
+    EMPTY_ADMIN_PORTAL_ACCESS
+  );
+  const [portalAccessReady, setPortalAccessReady] = useState(false);
+  const [portalCredentials, setPortalCredentials] = useState<PortalCredentialDoc[]>([]);
+  const [securityRole, setSecurityRole] = useState<PortalRole>('manager');
+  const [securityQuery, setSecurityQuery] = useState('');
+  const [securityDrafts, setSecurityDrafts] = useState<
+    Record<
+      string,
+      {
+        email: string;
+        password: string;
+        showPassword: boolean;
+        saving: boolean;
+        lastSetPassword?: string;
+        lastError?: string;
+        lastSavedAt?: string;
+      }
+    >
+  >({});
+  const firebaseProjectId =
+    (import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined) || '';
+  const firebaseFunctionsRegion =
+    (import.meta.env.VITE_FIREBASE_FUNCTIONS_REGION as string | undefined) ||
+    'us-central1';
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
     description?: string;
     confirmLabel?: string;
     onConfirm: () => void;
   } | null>(null);
+  const isOwnerPortal = portalAccess.kind === 'owner';
+  const isCodPanel = activePanel === 'cod';
+  const isBookingsPanel = activePanel === 'bookings';
+  const isLocalDeliveryPanel = activePanel === 'local-delivery';
+  const isSlipsPanel = activePanel === 'slips';
+  const isComplaintsPanel = activePanel === 'complaints';
+  const isRidersPanel = activePanel === 'riders';
+  const isReceiptsPanel = activePanel === 'receipts';
+  const isRiderHistoryPanel = activePanel === 'rider-history';
+  const isFranchisePanel = activePanel === 'franchise';
+  const visiblePanels = [
+    { key: 'cod', label: 'COD Accounts', mobileLabel: 'COD', icon: Users },
+    {
+      key: 'bookings',
+      label: 'Non COD',
+      mobileLabel: 'Non COD',
+      icon: Truck
+    },
+    {
+      key: 'local-delivery',
+      label: 'Local Delivery',
+      mobileLabel: 'Local',
+      icon: Truck
+    },
+    { key: 'riders', label: 'Riders', mobileLabel: 'Riders', icon: UserCircle2 },
+    { key: 'franchise', label: 'Franchise Applications', mobileLabel: 'Franchise', icon: Building2 },
+    {
+      key: 'receipts',
+      label: 'Delivery Receipts',
+      mobileLabel: 'Receipts',
+      icon: FileText
+    },
+    {
+      key: 'slips',
+      label: 'Booking Slip',
+      mobileLabel: 'Slips',
+      icon: FileText
+    },
+    {
+      key: 'complaints',
+      label: 'Complaints',
+      mobileLabel: 'Complaints',
+      icon: MessageSquare
+    },
+    {
+      key: 'rider-history',
+      label: 'Rider History',
+      mobileLabel: 'History',
+      icon: History
+    },
+    ...(isOwnerPortal
+      ? [{ key: 'security', label: 'Security', mobileLabel: 'Security', icon: Lock }]
+      : [])
+  ];
+  const portalCredentialMap = useMemo(() => {
+    const map = new Map<string, PortalCredentialDoc>();
+    portalCredentials.forEach((item) => {
+      map.set(`${item.role}_${normalizePortalCity(item.city)}`, item);
+    });
+    return map;
+  }, [portalCredentials]);
+
+  useEffect(() => {
+    if (!isOwnerPortal) return;
+    const unsubscribe = subscribePortalCredentials(
+      (items) => {
+        setPortalCredentials(items);
+      },
+      (error) => {
+        console.error('[Security] portalCredentials subscribe failed', error);
+      }
+    );
+    return () => {
+      unsubscribe();
+    };
+  }, [isOwnerPortal]);
+  const needsBookings = true;
+  const needsRiders = true;
+  const needsCodAccounts = true;
+  const deferredBookings = useDeferredValue(bookings);
+  const deferredCodAccounts = useDeferredValue(codAccounts);
+  const deferredRiders = useDeferredValue(riders);
+  const deferredFundRequests = useDeferredValue(fundRequests);
+  const deferredPayoutRequests = useDeferredValue(payoutRequests);
+  const deferredComplaints = useDeferredValue(complaints);
+  const bookingData = needsBookings ? deferredBookings : EMPTY_BOOKINGS;
+  const codAccountData = isCodPanel ? deferredCodAccounts : EMPTY_COD_ACCOUNTS;
+  const riderData = needsRiders ? deferredRiders : EMPTY_RIDERS;
+  const fundRequestData = isCodPanel
+    ? deferredFundRequests
+    : EMPTY_FUND_REQUESTS;
+  const payoutRequestData = isCodPanel
+    ? deferredPayoutRequests
+    : EMPTY_PAYOUT_REQUESTS;
+  const complaintData = isComplaintsPanel
+    ? deferredComplaints
+    : EMPTY_COMPLAINTS;
 
   const codStatusOptions: { key: CodAccountStatus; label: string }[] = [
     { key: 'pending', label: 'Pending' },
@@ -343,8 +546,11 @@ export function Admin() {
     if (notice.type === 'booking' && notice.trackingId) {
       return `booking:${notice.trackingId}`;
     }
-    if (notice.type === 'fund' && notice.requestId) {
-      return `fund:${notice.requestId}`;
+    if (
+      (notice.type === 'fund' || notice.type === 'payout') &&
+      notice.requestId
+    ) {
+      return `${notice.type}:${notice.requestId}`;
     }
     return '';
   };
@@ -479,43 +685,20 @@ export function Admin() {
   };
 
   const buildBookingLabelPayload = (booking: Booking) => {
-    const payloadObject = {
-      trackingId: booking.trackingId,
-      deliveryCode: booking.deliveryCode,
-      service: booking.serviceTitle,
-      weightKg: booking.weightKg,
-      codAmount: booking.codAmount || '0',
-      outOfCity: booking.outOfCity,
-      itemDetail: booking.itemDetail || '-',
-      specialInstruction: booking.specialInstruction || '-',
-      referenceNo: booking.referenceNo || '-',
-      orderId: booking.orderId || '-',
-      pieces: booking.pieces ?? 1,
-      bookedAt: booking.createdAt,
-      sender: {
-        name: booking.senderName || '-',
-        phone: booking.senderPhone || '-',
-        city: booking.senderCity || '-',
-        address: booking.senderAddress || '-'
-      },
-      receiver: {
-        name: booking.receiverName || '-',
-        phone: booking.receiverPhone || '-',
-        whatsapp: booking.receiverWhatsapp || '-',
-        city: booking.receiverCity || '-',
-        address: booking.receiverAddress || '-'
-      }
-    };
-    const encodedPayload = encodeURIComponent(JSON.stringify(payloadObject));
+    // Simplified QR payload: only tracking ID for easier scanning
     const envBase =
       (import.meta.env.VITE_PUBLIC_BASE_URL as string | undefined) || '';
     const baseUrl = envBase.trim()
       ? envBase.trim().replace(/\/+$/, '')
       : window.location.origin;
-    return `${baseUrl}/label?data=${encodedPayload}`;
+    return `${baseUrl}/label?tracking=${booking.trackingId}`;
   };
 
-  const buildSlipHtml = (booking: Booking, qrImage?: string) => {
+  const buildSlipHtml = (
+    booking: Booking,
+    trackingQrImage?: string,
+    parcelCodeQrImage?: string
+  ) => {
     const baseUrl = window.location.origin;
     const logoUrl = `${baseUrl}/WhatsApp%20Image%202026-02-20%20at%203.09.46%20PM.jpeg`;
     const datetimeValue = new Date(booking.createdAt).toLocaleString('en-PK', {
@@ -534,9 +717,14 @@ export function Admin() {
     const collectionAmount = booking.codAmount
       ? `Rs. ${booking.codAmount}`
       : 'Rs. 0';
-    const qrHtml = qrImage
-      ? `<img src="${qrImage}" alt="Shipment QR" />`
+    const trackingQrHtml = trackingQrImage
+      ? `<img src="${trackingQrImage}" alt="Shipment QR" />`
       : `<div class="qr-placeholder">QR</div>`;
+    const parcelCodeQrHtml = booking.parcelCode
+      ? parcelCodeQrImage
+        ? `<img src="${parcelCodeQrImage}" alt="Parcel Code QR" />`
+        : `<div class="qr-placeholder">QR</div>`
+      : `<div class="qr-placeholder">-</div>`;
     const barcodeSvg = buildBarcodeSvg(booking.trackingId);
     const escapeHtml = (value: string) =>
       value
@@ -588,6 +776,10 @@ export function Admin() {
       .barcode-text { text-align: center; font-size: 13px; font-weight: 700; letter-spacing: 0.12em; margin-top: 6px; color: var(--navy); }
       .qr { display: flex; align-items: center; justify-content: center; padding: 10px; border-radius: 16px; }
       .qr img { width: 140px; height: 140px; }
+      .qr-stack { display: grid; gap: 8px; }
+      .qr-card { text-align: center; padding: 8px; border-radius: 12px; background: #f8fafc; border: 1px solid var(--line); }
+      .qr-card img { width: 124px; height: 124px; }
+      .qr-label { font-size: 10px; color: #475569; text-transform: uppercase; letter-spacing: 0.1em; margin-top: 6px; font-weight: 700; }
       .qr-placeholder {
         width: 140px; height: 140px; border: 2px dashed #94a3b8; display: flex; align-items: center; justify-content: center; font-weight: 700; color: #94a3b8;
       }
@@ -662,7 +854,16 @@ export function Admin() {
             <div class="barcode-text">${escapeHtml(booking.trackingId)}</div>
           </div>
           <div class="qr glass">
-            ${qrHtml}
+            <div class="qr-stack">
+              <div class="qr-card">
+                ${trackingQrHtml}
+                <div class="qr-label">Tracking QR</div>
+              </div>
+              <div class="qr-card">
+                ${parcelCodeQrHtml}
+                <div class="qr-label">Parcel Code QR</div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -686,6 +887,14 @@ export function Admin() {
               <div class="info-value">${escapeHtml(
                 booking.orderId || booking.trackingId
               )}</div>
+            </div>
+            <div class="info-item span-2">
+              <div class="info-label">Tracking ID</div>
+              <div class="info-value">${escapeHtml(booking.trackingId || '-')}</div>
+            </div>
+            <div class="info-item span-2">
+              <div class="info-label">Parcel QR Serial / Label Code</div>
+              <div class="info-value">${escapeHtml(booking.parcelCode || '-')}</div>
             </div>
             <div class="info-item span-2">
               <div class="info-label">Origin</div>
@@ -776,18 +985,32 @@ export function Admin() {
   };
 
   const handlePrintSlip = async (booking: Booking) => {
-    let qrImage = '';
+    let trackingQrImage = '';
+    let parcelCodeQrImage = '';
     try {
       const payload = buildBookingLabelPayload(booking);
-      qrImage = await QRCode.toDataURL(payload, {
+      const { default: QRCode } = await getQRCodeModule();
+      trackingQrImage = await QRCode.toDataURL(payload, {
         margin: 2,
-        width: 340,
-        errorCorrectionLevel: 'H'
+        width: 480,
+        errorCorrectionLevel: 'M'
       });
     } catch {
-      qrImage = '';
+      trackingQrImage = '';
     }
-    const html = buildSlipHtml(booking, qrImage);
+    if (booking.parcelCode) {
+      try {
+        const { default: QRCode } = await getQRCodeModule();
+        parcelCodeQrImage = await QRCode.toDataURL(booking.parcelCode, {
+          margin: 2,
+          width: 420,
+          errorCorrectionLevel: 'M'
+        });
+      } catch {
+        parcelCodeQrImage = '';
+      }
+    }
+    const html = buildSlipHtml(booking, trackingQrImage, parcelCodeQrImage);
     const printWindow = window.open('', '_blank', 'width=900,height=700');
     if (!printWindow) {
       window.print();
@@ -799,18 +1022,32 @@ export function Admin() {
   };
 
   const handleDownloadSlip = async (booking: Booking) => {
-    let qrImage = '';
+    let trackingQrImage = '';
+    let parcelCodeQrImage = '';
     try {
       const payload = buildBookingLabelPayload(booking);
-      qrImage = await QRCode.toDataURL(payload, {
+      const { default: QRCode } = await getQRCodeModule();
+      trackingQrImage = await QRCode.toDataURL(payload, {
         margin: 2,
-        width: 340,
-        errorCorrectionLevel: 'H'
+        width: 480,
+        errorCorrectionLevel: 'M'
       });
     } catch {
-      qrImage = '';
+      trackingQrImage = '';
     }
-    const html = buildSlipHtml(booking, qrImage);
+    if (booking.parcelCode) {
+      try {
+        const { default: QRCode } = await getQRCodeModule();
+        parcelCodeQrImage = await QRCode.toDataURL(booking.parcelCode, {
+          margin: 2,
+          width: 420,
+          errorCorrectionLevel: 'M'
+        });
+      } catch {
+        parcelCodeQrImage = '';
+      }
+    }
+    const html = buildSlipHtml(booking, trackingQrImage, parcelCodeQrImage);
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -821,8 +1058,11 @@ export function Admin() {
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
-  const isNonCodBooking = (booking: Booking) => !isCodBooking(booking);
+  const isLocalDeliveryBooking = (booking: Booking) => booking.bookingCategory === 'local_delivery';
+  const isCodBookingVisible = (booking: Booking) => isCodBooking(booking) && !isLocalDeliveryBooking(booking);
+  const isNonCodBooking = (booking: Booking) => !isCodBooking(booking) && !isLocalDeliveryBooking(booking);
   useEffect(() => {
+    let cancelled = false;
     try {
       const raw = localStorage.getItem('bearfast_admin_dismissed_notifications');
       if (raw) {
@@ -836,60 +1076,133 @@ export function Admin() {
     } catch {
       // ignore storage errors
     }
+
+    const handleAccess = async (user: User | null) => {
+      if (!user || user.isAnonymous) {
+        if (!cancelled) {
+          setPortalAccess(EMPTY_ADMIN_PORTAL_ACCESS);
+          setPortalAccessReady(true);
+        }
+        return;
+      }
+      try {
+        const access = await loadAdminPortalAccess(user);
+        if (!cancelled) {
+          setPortalAccess(access);
+          setPortalAccessReady(true);
+        }
+      } catch {
+        if (!cancelled) setPortalAccessReady(true);
+      }
+    };
+
+    // Initial check if user is already here
+    if (auth.currentUser) {
+      handleAccess(auth.currentUser);
+    } else {
+      setPortalAccessReady(true);
+    }
+
     const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (cancelled) return;
       setAuthUser(user);
       setAuthReady(true);
+      if (user?.uid !== authUser?.uid) {
+        handleAccess(user);
+      }
     });
-    return () => unsubscribe();
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
-    if (!authReady || !authUser) return;
-    const unsubscribe = subscribeBookings((items) => {
-      setBookings(items);
-      setBookingsLoadError('');
-    }, (error) => {
+    if (!portalAccessReady) return;
+    const allowedKeys = new Set(visiblePanels.map((item) => item.key));
+    if (!allowedKeys.has(activePanel)) {
+      const fallbackPanel = isOwnerPortal ? 'cod' : 'bookings';
+      setActivePanel(fallbackPanel);
+    }
+  }, [activePanel, isOwnerPortal, portalAccessReady, visiblePanels]);
+
+  useEffect(() => {
+    if (!authReady || !authUser || !needsBookings || !portalAccessReady) return;
+    const handleItems = (items: Booking[]) => {
+      startTransition(() => {
+        setBookings(items);
+        setBookingsLoadError('');
+      });
+    };
+    const handleError = (error: Error) => {
       console.error('[Admin] bookings subscribe failed', error);
       setBookingsLoadError(
         'Unable to load bookings. Please check Firebase permissions.'
       );
-    });
+    };
+    const unsubscribe = subscribeBookings(handleItems, handleError);
     return () => unsubscribe();
-  }, [authReady, authUser?.uid]);
+  }, [
+    authReady,
+    authUser?.uid,
+    needsBookings,
+    portalAccessReady
+  ]);
 
   useEffect(() => {
-    if (!authReady || !authUser) return;
-    const unsubscribe = subscribeCodAccounts((items) => {
-      setCodAccounts(items);
-      setCodAccountsLoadError('');
-    }, (error) => {
+    if (!authReady || !authUser || !needsCodAccounts || !portalAccessReady) return;
+    const handleItems = (items: CodAccountRequest[]) => {
+      startTransition(() => {
+        setCodAccounts(items);
+        setCodAccountsLoadError('');
+      });
+    };
+    const handleError = (error: Error) => {
       console.error('[Admin] cod accounts subscribe failed', error);
       setCodAccountsLoadError(
         'Unable to load COD accounts. Please check Firebase permissions.'
       );
-    });
+    };
+    const unsubscribe = subscribeCodAccounts(handleItems, handleError);
     return () => unsubscribe();
-  }, [authReady, authUser?.uid]);
+  }, [
+    authReady,
+    authUser?.uid,
+    needsCodAccounts,
+    portalAccessReady
+  ]);
 
   useEffect(() => {
-    if (!authReady || !authUser) return;
-    const unsubscribe = subscribeRiders((items) => {
-      setRiders(items);
-      setRidersLoadError('');
-    }, (error) => {
+    if (!authReady || !authUser || !needsRiders || !portalAccessReady) return;
+    const handleItems = (items: RiderApplication[]) => {
+      startTransition(() => {
+        setRiders(items);
+        setRidersLoadError('');
+      });
+    };
+    const handleError = (error: Error) => {
       console.error('[Admin] riders subscribe failed', error);
       setRidersLoadError(
         'Unable to load riders. Please check Firebase permissions.'
       );
-    });
+    };
+    const unsubscribe = subscribeRiders(handleItems, handleError);
     return () => unsubscribe();
-  }, [authReady, authUser?.uid]);
+  }, [
+    authReady,
+    authUser?.uid,
+    needsRiders,
+    portalAccessReady
+  ]);
 
   useEffect(() => {
-    if (!authReady || !authUser) return;
+    if (!authReady || !authUser || !isCodPanel) return;
     const unsubscribe = subscribeFundRequests((items) => {
-      setFundRequests(items);
-      setFundRequestsLoadError('');
+      startTransition(() => {
+        setFundRequests(items);
+        setFundRequestsLoadError('');
+      });
     }, (error) => {
       console.error('[Admin] fund requests subscribe failed', error);
       setFundRequestsLoadError(
@@ -897,13 +1210,31 @@ export function Admin() {
       );
     });
     return () => unsubscribe();
-  }, [authReady, authUser?.uid]);
+  }, [authReady, authUser?.uid, isCodPanel]);
 
   useEffect(() => {
-    if (!authReady || !authUser) return;
+    if (!authReady || !authUser || !isCodPanel) return;
+    const unsubscribe = subscribePayoutRequests((items) => {
+      startTransition(() => {
+        setPayoutRequests(items);
+        setPayoutRequestsLoadError('');
+      });
+    }, (error) => {
+      console.error('[Admin] payout requests subscribe failed', error);
+      setPayoutRequestsLoadError(
+        'Unable to load payout requests. Please check Firebase permissions.'
+      );
+    });
+    return () => unsubscribe();
+  }, [authReady, authUser?.uid, isCodPanel]);
+
+  useEffect(() => {
+    if (!authReady || !authUser || !isComplaintsPanel) return;
     const unsubscribe = subscribeMerchantFeedback((items) => {
-      setComplaints(items);
-      setComplaintsLoadError('');
+      startTransition(() => {
+        setComplaints(items);
+        setComplaintsLoadError('');
+      });
     }, (error) => {
       console.error('[Admin] complaints subscribe failed', error);
       setComplaintsLoadError(
@@ -911,7 +1242,26 @@ export function Admin() {
       );
     });
     return () => unsubscribe();
-  }, [authReady, authUser?.uid]);
+  }, [authReady, authUser?.uid, isComplaintsPanel]);
+
+  // Franchise Applications Subscription
+  useEffect(() => {
+    if (!authReady || !authUser || !isFranchisePanel) return;
+    
+    const unsubscribe = subscribeFranchiseApplications((applications) => {
+      startTransition(() => {
+        setFranchiseApplications(applications);
+        setFranchiseLoadError('');
+      });
+    }, (error) => {
+      console.error('[Admin] franchise subscribe failed', error);
+      setFranchiseLoadError(
+        'Unable to load franchise applications. Please check Firebase permissions.'
+      );
+    });
+    
+    return () => unsubscribe();
+  }, [authReady, authUser?.uid, isFranchisePanel]);
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);
@@ -920,6 +1270,9 @@ export function Admin() {
     }
     if (params.get('tab') === 'bookings') {
       setActivePanel('bookings');
+    }
+    if (params.get('tab') === 'local-delivery') {
+      setActivePanel('local-delivery');
     }
     if (params.get('tab') === 'slips') {
       setActivePanel('slips');
@@ -935,6 +1288,12 @@ export function Admin() {
     }
     if (params.get('tab') === 'rider-history') {
       setActivePanel('rider-history');
+    }
+    if (params.get('tab') === 'franchise') {
+      setActivePanel('franchise');
+    }
+    if (params.get('tab') === 'security') {
+      setActivePanel('security');
     }
     if (params.get('tab') === 'cod') {
       const province = params.get('province');
@@ -976,31 +1335,31 @@ export function Admin() {
   }, [highlightedAccounts]);
 
   const counts = useMemo(() => {
-    const nonCodBookings = bookings.filter((booking) => isNonCodBooking(booking));
+    const baseBookings = bookingData.filter((booking) => isNonCodBooking(booking));
     const base: Record<string, number> = {
-      all: nonCodBookings.length
+      all: baseBookings.length
     };
     STATUS_OPTIONS.forEach((status) => {
-      base[status.key] = nonCodBookings.filter(
+      base[status.key] = baseBookings.filter(
         (booking) => booking.status === status.key
       ).length;
     });
     return base;
-  }, [bookings]);
+  }, [bookingData]);
 
   const codCounts = useMemo(() => {
     const base: Record<string, number> = {
-      all: codAccounts.length,
+      all: codAccountData.length,
       pending: 0,
       approved: 0,
       rejected: 0,
       suspended: 0
     };
-    codAccounts.forEach((account) => {
+    codAccountData.forEach((account) => {
       base[account.status] = (base[account.status] || 0) + 1;
     });
     return base;
-  }, [codAccounts]);
+  }, [codAccountData]);
 
   const codProvinceCounts = useMemo(() => {
     const base = {
@@ -1009,7 +1368,7 @@ export function Admin() {
       kpk: 0,
       balochistan: 0
     };
-    codAccounts.forEach((account) => {
+    codAccountData.forEach((account) => {
       const province = getProvinceFromCity(account.city);
       if (province === 'punjab') base.punjab += 1;
       if (province === 'sindh') base.sindh += 1;
@@ -1017,7 +1376,7 @@ export function Admin() {
       if (province === 'balochistan') base.balochistan += 1;
     });
     return base;
-  }, [codAccounts]);
+  }, [codAccountData]);
 
   const codProvincePendingCounts = useMemo(() => {
     const base = {
@@ -1026,7 +1385,7 @@ export function Admin() {
       kpk: 0,
       balochistan: 0
     };
-    codAccounts.forEach((account) => {
+    codAccountData.forEach((account) => {
       if (account.status !== 'pending') return;
       const province = getProvinceFromCity(account.city);
       if (province === 'punjab') base.punjab += 1;
@@ -1035,21 +1394,21 @@ export function Admin() {
       if (province === 'balochistan') base.balochistan += 1;
     });
     return base;
-  }, [codAccounts]);
+  }, [codAccountData]);
 
   const riderCounts = useMemo(() => {
     const base: Record<string, number> = {
-      all: riders.length,
+      all: riderData.length,
       pending: 0,
       approved: 0,
       rejected: 0,
       suspended: 0
     };
-    riders.forEach((rider) => {
+    riderData.forEach((rider) => {
       base[rider.status] = (base[rider.status] || 0) + 1;
     });
     return base;
-  }, [riders]);
+  }, [riderData]);
 
   const riderProvinceCounts = useMemo(() => {
     const base = {
@@ -1058,7 +1417,7 @@ export function Admin() {
       kpk: 0,
       balochistan: 0
     };
-    riders.forEach((rider) => {
+    riderData.forEach((rider) => {
       const province = getProvinceFromCity(rider.city);
       if (province === 'punjab') base.punjab += 1;
       if (province === 'sindh') base.sindh += 1;
@@ -1066,10 +1425,10 @@ export function Admin() {
       if (province === 'balochistan') base.balochistan += 1;
     });
     return base;
-  }, [riders]);
+  }, [riderData]);
 
   const filtered = useMemo(() => {
-    return bookings.filter((booking) => {
+    return bookingData.filter((booking) => {
       if (!isNonCodBooking(booking)) return false;
       const matchStatus =
         statusFilter === 'all' ? true : booking.status === statusFilter;
@@ -1078,13 +1437,18 @@ export function Admin() {
         : true;
       return matchStatus && matchQuery;
     });
-  }, [bookings, statusFilter, query]);
+  }, [bookingData, statusFilter, query]);
+
+  const slipBaseBookings = useMemo(
+    () =>
+      slipTab === 'cod'
+        ? bookingData.filter((booking) => isCodBooking(booking))
+        : bookingData.filter((booking) => isNonCodBooking(booking)),
+    [bookingData, slipTab]
+  );
 
   const slipFiltered = useMemo(() => {
-    const base =
-      slipTab === 'cod'
-        ? bookings.filter((booking) => isCodBooking(booking))
-        : bookings.filter((booking) => isNonCodBooking(booking));
+    const base = slipBaseBookings;
     const search = slipQuery.trim().toLowerCase();
     if (!search) return base;
     return base.filter((booking) => {
@@ -1106,14 +1470,20 @@ export function Admin() {
         .toLowerCase();
       return haystack.includes(search);
     });
-  }, [bookings, slipQuery, slipTab]);
+  }, [slipBaseBookings, slipQuery]);
+
+  const deliveryReceiptBase = useMemo(
+    () =>
+      bookingData.filter(
+        (booking) =>
+          booking.assignedRiderId &&
+          (booking.status === 'delivered' || booking.status === 'payment_received')
+      ),
+    [bookingData]
+  );
 
   const deliveryReceipts = useMemo(() => {
-    const base = bookings.filter(
-      (booking) =>
-        booking.assignedRiderId &&
-        (booking.status === 'delivered' || booking.status === 'payment_received')
-    );
+    const base = deliveryReceiptBase;
     const search = receiptQuery.trim().toLowerCase();
     const filteredBase = search
       ? base.filter((booking) => {
@@ -1144,10 +1514,10 @@ export function Admin() {
       ).getTime();
       return bTime - aTime;
     });
-  }, [bookings, receiptQuery]);
+  }, [deliveryReceiptBase, receiptQuery]);
 
   const filteredCodAccounts = useMemo(() => {
-    return codAccounts.filter((account) => {
+    return codAccountData.filter((account) => {
       const matchStatus =
         codStatusFilter === 'all' ? true : account.status === codStatusFilter;
       const normalizedCity = normalizeCityName(account.city);
@@ -1169,18 +1539,18 @@ export function Admin() {
       const provinceOk = codCityFilter === 'all' ? matchProvince : true;
       return matchStatus && provinceOk && matchCity && matchQuery;
     });
-  }, [codAccounts, codStatusFilter, codCityFilter, codQuery, codProvinceFilter]);
+  }, [codAccountData, codStatusFilter, codCityFilter, codQuery, codProvinceFilter]);
 
   const riderCityOptions = useMemo(() => {
     const cities = new Set<string>();
-    riders.forEach((rider) => {
+    riderData.forEach((rider) => {
       if (rider.city) cities.add(rider.city);
     });
     return Array.from(cities).sort();
-  }, [riders]);
+  }, [riderData]);
 
   const filteredRiders = useMemo(() => {
-    return riders.filter((rider) => {
+    return riderData.filter((rider) => {
       const matchStatus =
         riderStatusFilter === 'all' ? true : rider.status === riderStatusFilter;
       const matchCity =
@@ -1208,14 +1578,14 @@ export function Admin() {
       const provinceOk = riderCityFilter === 'all' ? matchProvince : true;
       return matchStatus && provinceOk && matchCity && matchQuery;
     });
-  }, [riders, riderStatusFilter, riderCityFilter, riderQuery, riderProvinceFilter]);
+  }, [riderData, riderStatusFilter, riderCityFilter, riderQuery, riderProvinceFilter]);
 
   const riderStats = useMemo(() => {
     const stats: Record<
       string,
       { total: number; byStatus: Record<BookingStatusKey, number> }
     > = {};
-    bookings.forEach((booking) => {
+    bookingData.forEach((booking) => {
       if (!booking.assignedRiderId) return;
       if (!stats[booking.assignedRiderId]) {
         stats[booking.assignedRiderId] = {
@@ -1229,11 +1599,11 @@ export function Admin() {
         (bucket.byStatus[booking.status] || 0) + 1;
     });
     return stats;
-  }, [bookings]);
+  }, [bookingData]);
 
   const riderBookingMap = useMemo(() => {
     const map = new Map<string, Booking[]>();
-    bookings.forEach((booking) => {
+    bookingData.forEach((booking) => {
       if (!booking.assignedRiderId) return;
       if (!map.has(booking.assignedRiderId)) {
         map.set(booking.assignedRiderId, []);
@@ -1248,7 +1618,7 @@ export function Admin() {
       });
     });
     return map;
-  }, [bookings]);
+  }, [bookingData]);
 
   const riderHistorySummary = useMemo(() => {
     const totals = {
@@ -1281,8 +1651,9 @@ export function Admin() {
   }, [filteredRiders, riderStats, riderBookingMap]);
 
   const approvedActiveRiders = useMemo(
-    () => riders.filter((rider) => rider.status === 'approved' && rider.authUid),
-    [riders]
+    () =>
+      riderData.filter((rider) => rider.status === 'approved' && rider.authUid),
+    [riderData]
   );
 
   const riderLookup = useMemo(() => {
@@ -1296,7 +1667,7 @@ export function Admin() {
   }, [approvedActiveRiders]);
 
   const totalCodBalance = useMemo(() => {
-    return codAccounts.reduce((sum, account) => {
+    return codAccountData.reduce((sum, account) => {
       const planTotal = Number.isFinite(account.planTotal) ? account.planTotal : 0;
       const fallback = Math.max(0, planTotal - CARD_FEE);
       const wallet =
@@ -1305,7 +1676,7 @@ export function Admin() {
           : fallback;
       return sum + wallet;
     }, 0);
-  }, [codAccounts]);
+  }, [codAccountData]);
 
   const codBookingMap = useMemo(() => {
     const map = new Map<
@@ -1320,7 +1691,7 @@ export function Admin() {
         lastBooking?: string;
       }
     >();
-    bookings.forEach((booking) => {
+    bookingData.forEach((booking) => {
       if (!isCodBooking(booking)) return;
       const key =
         booking.merchantId ||
@@ -1358,23 +1729,27 @@ export function Admin() {
       map.set(key, current);
     });
     return map;
-  }, [bookings]);
+  }, [bookingData]);
 
   const selectedAccount = useMemo(() => {
     if (!selectedAccountId) return null;
-    return codAccounts.find((account) => account.id === selectedAccountId) ?? null;
-  }, [codAccounts, selectedAccountId]);
+    return (
+      deferredCodAccounts.find((account) => account.id === selectedAccountId) ??
+      null
+    );
+  }, [deferredCodAccounts, selectedAccountId]);
 
   useEffect(() => {
+    if (!isCodPanel) return;
     if (selectedAccountId && !selectedAccount) {
       setSelectedAccountId(null);
     }
-  }, [selectedAccountId, selectedAccount]);
+  }, [isCodPanel, selectedAccountId, selectedAccount]);
 
   const selectedBookings = useMemo(() => {
     if (!selectedAccount) return [];
     const email = selectedAccount.email?.toLowerCase().trim();
-    return bookings.filter((booking) => {
+    return bookingData.filter((booking) => {
       if (!isCodBooking(booking)) return false;
       if (booking.merchantId && booking.merchantId === selectedAccount.id) {
         return true;
@@ -1388,7 +1763,7 @@ export function Admin() {
       }
       return false;
     });
-  }, [bookings, selectedAccount]);
+  }, [bookingData, selectedAccount]);
 
   const selectedMetrics = useMemo(() => {
     const totalParcels = selectedBookings.length;
@@ -1418,6 +1793,22 @@ export function Admin() {
       }
       return sum;
     }, 0);
+    const officeSettlementAmount = selectedBookings.reduce((sum, booking) => {
+      const value = Number(booking.codAmount || 0);
+      if (Number.isNaN(value)) return sum;
+      if (booking.status === 'payment_received' && !booking.payoutPaidAt) {
+        return sum + value;
+      }
+      return sum;
+    }, 0);
+    const paidOutAmount = selectedBookings.reduce((sum, booking) => {
+      const value = Number(booking.codAmount || 0);
+      if (Number.isNaN(value)) return sum;
+      if (booking.payoutPaidAt) {
+        return sum + value;
+      }
+      return sum;
+    }, 0);
     const pendingCodAmount = selectedBookings.reduce((sum, booking) => {
       const value = Number(booking.codAmount || 0);
       if (Number.isNaN(value)) return sum;
@@ -1440,6 +1831,8 @@ export function Admin() {
       cancelled,
       totalCharges,
       totalCodCollected,
+      officeSettlementAmount,
+      paidOutAmount,
       pendingCodAmount,
       pendingPayments,
       lastActivity
@@ -1520,17 +1913,44 @@ export function Admin() {
         });
       }
     });
+    payoutRequestData
+      .filter((request) => request.accountId === selectedAccount.id)
+      .forEach((request) => {
+        base.push({
+          id: request.id,
+          type: 'withdrawal',
+          amount: request.amount,
+          date: request.approvedAt || request.createdAt,
+          status:
+            request.status === 'approved'
+              ? 'settled'
+              : request.status === 'rejected'
+                ? 'rejected'
+                : 'pending',
+          notes:
+            request.status === 'approved'
+              ? `COD payout handed over (${request.shipmentCount} shipments)`
+              : request.status === 'rejected'
+                ? 'COD payout request rejected'
+                : `COD payout requested (${request.shipmentCount} shipments)`
+        });
+      });
     const extras = manualTransactions[selectedAccount.id] || [];
     return [...base, ...extras].sort(
       (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
     );
-  }, [selectedAccount, selectedBookings, manualTransactions]);
+  }, [selectedAccount, selectedBookings, payoutRequestData, manualTransactions]);
 
   const transactionTotals = useMemo(() => {
     return merchantTransactions.reduce(
       (acc, transaction) => {
         if (transaction.type === 'deposit') acc.deposits += transaction.amount;
-        if (transaction.type === 'withdrawal') acc.withdrawals += transaction.amount;
+        if (
+          transaction.type === 'withdrawal' &&
+          transaction.status === 'settled'
+        ) {
+          acc.withdrawals += transaction.amount;
+        }
         if (transaction.type === 'cod' && transaction.status === 'settled') {
           acc.cod += transaction.amount;
         }
@@ -1543,9 +1963,11 @@ export function Admin() {
 
   const filteredParcels = useMemo(() => {
     return selectedBookings.filter((booking) => {
+      const queryNeedle = parcelQuery.trim().toLowerCase();
       const matchQuery = parcelQuery.trim()
-        ? booking.trackingId.toLowerCase().includes(parcelQuery.trim().toLowerCase()) ||
-          booking.receiverName.toLowerCase().includes(parcelQuery.trim().toLowerCase())
+        ? booking.trackingId.toLowerCase().includes(queryNeedle) ||
+          (booking.parcelCode || '').toLowerCase().includes(queryNeedle) ||
+          booking.receiverName.toLowerCase().includes(queryNeedle)
         : true;
       const matchStatus =
         parcelStatusFilter === 'all'
@@ -1560,8 +1982,8 @@ export function Admin() {
 
   const filteredComplaints = useMemo(() => {
     const needle = complaintsQuery.trim().toLowerCase();
-    if (!needle) return complaints;
-    return complaints.filter((entry) => {
+    if (!needle) return complaintData;
+    return complaintData.filter((entry) => {
       return [
         entry.subject,
         entry.message,
@@ -1573,7 +1995,7 @@ export function Admin() {
         .filter(Boolean)
         .some((value) => String(value).toLowerCase().includes(needle));
     });
-  }, [complaints, complaintsQuery]);
+  }, [complaintData, complaintsQuery]);
 
   const handleOpenMerchant = (accountId: string) => {
     setSelectedAccountId(accountId);
@@ -1582,8 +2004,12 @@ export function Admin() {
   };
 
   const pendingFundRequests = useMemo(
-    () => fundRequests.filter((request) => request.status === 'pending'),
-    [fundRequests]
+    () => fundRequestData.filter((request) => request.status === 'pending'),
+    [fundRequestData]
+  );
+  const pendingPayoutRequests = useMemo(
+    () => payoutRequestData.filter((request) => request.status === 'pending'),
+    [payoutRequestData]
   );
   const selectedFundRequests = useMemo(() => {
     if (!selectedAccount) return [];
@@ -1591,22 +2017,29 @@ export function Admin() {
       (request) => request.accountId === selectedAccount.id
     );
   }, [pendingFundRequests, selectedAccount]);
+  const selectedPayoutRequests = useMemo(() => {
+    if (!selectedAccount) return [];
+    return pendingPayoutRequests.filter(
+      (request) => request.accountId === selectedAccount.id
+    );
+  }, [pendingPayoutRequests, selectedAccount]);
 
   useEffect(() => {
-    const nextIds = new Set(bookings.map((item) => item.trackingId));
+    if (!isCodPanel) return;
+    const nextIds = new Set(bookingData.map((item) => item.trackingId));
     if (!bookingsInitializedRef.current) {
       bookingIdsRef.current = nextIds;
       bookingsInitializedRef.current = true;
       return;
     }
     const prev = bookingIdsRef.current;
-    const newBookings = bookings.filter((item) => !prev.has(item.trackingId));
+    const newBookings = bookingData.filter((item) => !prev.has(item.trackingId));
     bookingIdsRef.current = nextIds;
     newBookings.forEach((booking) => {
       if (!isCodBooking(booking)) return;
       const accountId = booking.merchantId || undefined;
       const accountName =
-        codAccounts.find((account) => account.id === accountId)?.companyName ||
+        deferredCodAccounts.find((account) => account.id === accountId)?.companyName ||
         booking.merchantName ||
         'Merchant';
       flashAccount(accountId);
@@ -1618,10 +2051,11 @@ export function Admin() {
         trackingId: booking.trackingId
       });
     });
-  }, [bookings, codAccounts]);
+  }, [isCodPanel, bookingData, deferredCodAccounts]);
 
   useEffect(() => {
-    const pending = fundRequests.filter((request) => request.status === 'pending');
+    if (!isCodPanel) return;
+    const pending = fundRequestData.filter((request) => request.status === 'pending');
     const nextIds = new Set(pending.map((request) => request.id));
     if (!fundsInitializedRef.current) {
       fundIdsRef.current = nextIds;
@@ -1643,7 +2077,35 @@ export function Admin() {
         requestId: request.id
       });
     });
-  }, [fundRequests]);
+  }, [isCodPanel, fundRequestData]);
+
+  useEffect(() => {
+    if (!isCodPanel) return;
+    const pending = payoutRequestData.filter(
+      (request) => request.status === 'pending'
+    );
+    const nextIds = new Set(pending.map((request) => request.id));
+    if (!payoutsInitializedRef.current) {
+      payoutIdsRef.current = nextIds;
+      payoutsInitializedRef.current = true;
+      return;
+    }
+    const prev = payoutIdsRef.current;
+    const newRequests = pending.filter((request) => !prev.has(request.id));
+    payoutIdsRef.current = nextIds;
+    newRequests.forEach((request) => {
+      flashAccount(request.accountId);
+      addNotification({
+        type: 'payout',
+        title: 'New payout request received',
+        detail: `${request.companyName || 'Merchant'} • Rs. ${formatAmount(
+          request.amount
+        )}`,
+        accountId: request.accountId,
+        requestId: request.id
+      });
+    });
+  }, [isCodPanel, payoutRequestData]);
 
   const merchantActivity = useMemo(() => {
     if (!selectedAccount) return [];
@@ -1681,11 +2143,30 @@ export function Admin() {
         });
       }
     });
+    payoutRequestData
+      .filter((request) => request.accountId === selectedAccount.id)
+      .forEach((request) => {
+        base.push({
+          title:
+            request.status === 'approved'
+              ? 'COD payout completed'
+              : request.status === 'rejected'
+                ? 'COD payout request rejected'
+                : 'COD payout requested',
+          detail: `Rs. ${formatAmount(request.amount)} • ${request.shipmentCount} shipments`,
+          date:
+            request.status === 'approved'
+              ? request.approvedAt || request.createdAt
+              : request.status === 'rejected'
+                ? request.rejectedAt || request.createdAt
+                : request.createdAt
+        });
+      });
     const manual = adminActivity[selectedAccount.id] || [];
     return [...base, ...manual].sort(
       (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
     );
-  }, [selectedAccount, selectedBookings, adminActivity]);
+  }, [selectedAccount, selectedBookings, payoutRequestData, adminActivity]);
 
   const shipmentSeries = merchantMonthlySeries.map((item) => item.shipments);
   const revenueSeries = merchantMonthlySeries.map((item) => item.revenue);
@@ -1749,7 +2230,7 @@ export function Admin() {
       items.push({ key, label, count: 0 });
     }
     const lookup = new Map(items.map((item) => [item.key, item]));
-    codAccounts.forEach((account) => {
+    codAccountData.forEach((account) => {
       const created = new Date(account.createdAt);
       if (Number.isNaN(created.getTime())) return;
       const key = `${created.getFullYear()}-${created.getMonth() + 1}`;
@@ -1757,7 +2238,7 @@ export function Admin() {
       if (entry) entry.count += 1;
     });
     return items;
-  }, [codAccounts]);
+  }, [codAccountData]);
 
   const maxMonthly = Math.max(1, ...monthlyData.map((item) => item.count));
 
@@ -1800,6 +2281,26 @@ export function Admin() {
       console.error('[Admin] status update failed', error);
       setActionError(
         'Unable to update account status. Please check Firebase permissions.'
+      );
+    }
+  };
+
+  const handleBookingStatusChange = async (
+    booking: Booking,
+    nextStatus: BookingStatusKey,
+    rejectionReason?: string
+  ) => {
+    try {
+      await updateBookingStatus(
+        booking.trackingId,
+        nextStatus,
+        rejectionReason
+      );
+      setActionError('');
+    } catch (error) {
+      console.error('[Admin] booking status update failed', error);
+      setActionError(
+        'Unable to update booking status. Please check Firebase permissions.'
       );
     }
   };
@@ -1870,15 +2371,124 @@ export function Admin() {
     );
   };
 
+  const handleApprovePayoutRequest = async (request: PayoutRequest) => {
+    try {
+      const approvedAt = new Date().toISOString();
+      const approvedBy = auth.currentUser?.email || null;
+      await markPayoutPaidForBookings(request.bookingIds || [], {
+        paidAt: approvedAt,
+        paidBy: approvedBy,
+        requestId: request.id
+      });
+      await updatePayoutRequestStatus(request.id, 'approved', {
+        approvedAt,
+        approvedBy,
+        rejectedAt: null,
+        rejectedBy: null
+      });
+      setActionError('');
+      pushAdminActivity(
+        request.accountId,
+        'COD payout completed',
+        `Rs. ${formatAmount(request.amount)} handed over from office. Wallet balance kept separate.`
+      );
+    } catch (error) {
+      console.error('[Admin] payout approve failed', error);
+      setActionError(
+        'Unable to approve payout request. Please check Firebase permissions.'
+      );
+    }
+  };
+
+  const handleRejectPayoutRequest = async (request: PayoutRequest) => {
+    try {
+      const rejectedAt = new Date().toISOString();
+      const rejectedBy = auth.currentUser?.email || null;
+      await clearPayoutRequestFromBookings(request.bookingIds || []);
+      await updatePayoutRequestStatus(request.id, 'rejected', {
+        approvedAt: null,
+        approvedBy: null,
+        rejectedAt,
+        rejectedBy
+      });
+      setActionError('');
+      pushAdminActivity(
+        request.accountId,
+        'COD payout request rejected',
+        `Rs. ${formatAmount(request.amount)} released back for review`
+      );
+    } catch (error) {
+      console.error('[Admin] payout reject failed', error);
+      setActionError(
+        'Unable to reject payout request. Please check Firebase permissions.'
+      );
+    }
+  };
+
   const handleClear = async () => {
     await deleteAllBookings();
     setBookings([]);
+  };
+
+  const handleReceiptClear = async () => {
+    try {
+      await deleteBookingsByTrackingIds(
+        deliveryReceiptBase.map((booking) => booking.trackingId)
+      );
+      setActionError('');
+    } catch (error) {
+      console.error('[Admin] receipt clear failed', error);
+      setActionError(
+        'Unable to clear delivery receipts. Please check Firebase permissions.'
+      );
+    }
+  };
+
+  const handleSlipClear = async () => {
+    try {
+      await deleteBookingsByTrackingIds(
+        slipBaseBookings.map((booking) => booking.trackingId)
+      );
+      setActionError('');
+    } catch (error) {
+      console.error('[Admin] slip clear failed', error);
+      setActionError(
+        'Unable to clear booking slips. Please check Firebase permissions.'
+      );
+    }
   };
 
   const handleCodClear = async () => {
     await clearCodAccounts();
     setCodAccounts([]);
     setSelectedAccountId(null);
+  };
+
+  const handleDeleteMerchantParcelHistory = async () => {
+    if (!selectedAccount) return;
+    const trackingIds = selectedBookings.map((booking) => booking.trackingId);
+    if (!trackingIds.length) return;
+    try {
+      setIsDeletingMerchantParcels(true);
+      await deleteBookingsByTrackingIds(trackingIds);
+      setActionError('');
+      pushAdminActivity(
+        selectedAccount.id,
+        'Parcel history deleted',
+        `${trackingIds.length} shipments removed by admin`
+      );
+      setParcelQuery('');
+      setParcelStatusFilter('all');
+      setParcelFrom('');
+      setParcelTo('');
+    } catch (error) {
+      console.error('[Admin] merchant parcel history delete failed', error);
+      setActionError(
+        'Unable to delete merchant parcel history. Please check Firebase permissions.'
+      );
+    } finally {
+      setIsDeletingMerchantParcels(false);
+    }
   };
 
   const handleRiderClear = async () => {
@@ -1913,6 +2523,170 @@ export function Admin() {
     }
   };
 
+  const portalAccountEndpoint = useMemo(() => {
+    if (!firebaseProjectId) return '';
+    return `https://${firebaseFunctionsRegion}-${firebaseProjectId}.cloudfunctions.net/upsertPortalAccount`;
+  }, [firebaseFunctionsRegion, firebaseProjectId]);
+
+  const buildSuggestedPortalEmail = (role: PortalRole, city: string) => {
+    const slug = normalizePortalCity(city);
+    if (!slug) return '';
+    return `${role}.${slug}@bearfast.pk`;
+  };
+
+  const getDefaultAccountantPassword = (city: string) => {
+    const citySlug = normalizePortalCity(city);
+    const entry = Object.entries(ACCOUNTANT_PORTAL_DEFAULT_CREDENTIALS).find(
+      ([, value]) => normalizePortalCity(value.city) === citySlug
+    );
+    return entry?.[1].password || '';
+  };
+
+  const generatePassword = () => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    let out = '';
+    for (let i = 0; i < 10; i += 1) {
+      out += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+    return `BF-${out}`;
+  };
+
+  const updateSecurityDraft = (
+    key: string,
+    patch:
+      | Partial<{
+          email: string;
+          password: string;
+          showPassword: boolean;
+          saving: boolean;
+          lastSetPassword?: string;
+          lastError?: string;
+          lastSavedAt?: string;
+        }>
+      | ((prev: {
+          email: string;
+          password: string;
+          showPassword: boolean;
+          saving: boolean;
+          lastSetPassword?: string;
+          lastError?: string;
+          lastSavedAt?: string;
+        }) => Partial<{
+          email: string;
+          password: string;
+          showPassword: boolean;
+          saving: boolean;
+          lastSetPassword?: string;
+          lastError?: string;
+          lastSavedAt?: string;
+        }>)
+  ) => {
+    setSecurityDrafts((prev) => {
+      const existing = prev[key] || {
+        email: '',
+        password: '',
+        showPassword: false,
+        saving: false
+      };
+      const nextPatch = typeof patch === 'function' ? patch(existing) : patch;
+      return {
+        ...prev,
+        [key]: { ...existing, ...nextPatch }
+      };
+    });
+  };
+
+  const savePortalAccount = async (role: PortalRole, city: string) => {
+    const citySlug = normalizePortalCity(city);
+    const key = `${role}_${citySlug}`;
+    const stored = portalCredentialMap.get(key);
+    const draft = securityDrafts[key];
+    const email = normalizePortalEmail(
+      draft?.email || stored?.email || buildSuggestedPortalEmail(role, citySlug)
+    );
+    const password = draft?.password || '';
+
+    if (!authUser) {
+      updateSecurityDraft(key, { lastError: 'No authenticated admin user.' });
+      return;
+    }
+    if (!portalAccountEndpoint) {
+      updateSecurityDraft(key, {
+        lastError: 'Missing Firebase Functions endpoint (projectId not configured).'
+      });
+      return;
+    }
+    if (!email) {
+      updateSecurityDraft(key, { lastError: 'Email is required.' });
+      return;
+    }
+
+    updateSecurityDraft(key, {
+      saving: true,
+      lastError: '',
+      lastSavedAt: undefined
+    });
+
+    try {
+      const token = await authUser.getIdToken();
+      const response = await fetch(portalAccountEndpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          role,
+          city: citySlug,
+          email,
+          password: password ? password : null
+        })
+      });
+
+      const payload = (await response.json().catch(() => null)) as
+        | { ok?: boolean; error?: string }
+        | null;
+
+      if (!response.ok) {
+        throw new Error(payload?.error || `Save failed (${response.status})`);
+      }
+
+      updateSecurityDraft(key, {
+        saving: false,
+        password: '',
+        lastSetPassword: password || undefined,
+        lastSavedAt: new Date().toISOString()
+      });
+    } catch (error) {
+      updateSecurityDraft(key, {
+        saving: false,
+        lastError:
+          error instanceof Error
+            ? error.message
+            : 'Save failed. Please try again.'
+      });
+    }
+  };
+
+  const openPortalLogin = (role: PortalRole, email: string, password?: string) => {
+    if (typeof window === 'undefined') return;
+    const normalizedEmail = normalizePortalEmail(email);
+    if (!normalizedEmail) return;
+    if (role === 'manager') {
+      window.localStorage.setItem('bearfast_manager_login_email', normalizedEmail);
+      if (password) {
+        window.localStorage.setItem('bearfast_manager_login_password', password);
+      }
+      navigate('/manager/login');
+      return;
+    }
+    window.localStorage.setItem('bearfast_accountant_login_email', normalizedEmail);
+    if (password) {
+      window.localStorage.setItem('bearfast_accountant_login_password', password);
+    }
+    navigate('/accountant-login');
+  };
+
   const handleLogout = async () => {
     try {
       await signOut(auth);
@@ -1921,95 +2695,117 @@ export function Admin() {
     }
   };
 
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+
+  if (!authReady || !portalAccessReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 antialiased">
+        <div className="flex flex-col items-center gap-4">
+          <div className="h-12 w-12 rounded-2xl bg-blue-600/10 flex items-center justify-center animate-pulse">
+            <div className="h-5 w-5 rounded-full border-2 border-blue-600 border-t-transparent animate-spin" />
+          </div>
+          <p className="text-sm font-medium text-slate-600 tracking-wide">
+            Loading dashboard...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
-      className="admin-ui min-h-screen overflow-x-hidden bg-gradient-to-b from-slate-50 via-slate-50 to-slate-100/70 text-slate-900 antialiased"
+      className="admin-ui min-h-screen overflow-x-hidden bg-gradient-to-br from-slate-50 via-white to-blue-50/30 text-slate-900 antialiased"
       style={{ fontFamily: "'Poppins', 'Inter', system-ui, sans-serif" }}>
-      <aside className="hidden lg:flex fixed inset-y-0 left-0 w-64 flex-col bg-[#0F172A] text-slate-200">
-        <div className="px-6 py-6 flex items-center gap-3">
-          <div className="h-11 w-11 rounded-2xl bg-white/10 flex items-center justify-center">
-            <LayoutGrid className="h-5 w-5 text-white" />
+      
+      {/* Mobile Sidebar Overlay */}
+      {isMobileSidebarOpen && (
+        <div 
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm lg:hidden"
+          onClick={() => setIsMobileSidebarOpen(false)}
+        />
+      )}
+
+      {/* Sidebar - Premium Design */}
+      <aside className={`fixed inset-y-0 left-0 z-50 w-72 flex flex-col bg-gradient-to-b from-slate-900 via-slate-800 to-slate-900 text-slate-200 transition-all duration-500 ease-in-out lg:translate-x-0 ${isMobileSidebarOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full'}`}>
+        {/* Logo Section */}
+        <div className="px-6 py-8 flex items-center gap-4 border-b border-white/10 bg-gradient-to-r from-blue-600/20 to-purple-600/20">
+          <div className="h-14 w-14 rounded-2xl bg-gradient-to-br from-blue-500 via-blue-600 to-indigo-600 flex items-center justify-center shadow-xl shadow-blue-500/40 ring-4 ring-blue-500/20">
+            <LayoutGrid className="h-7 w-7 text-white" />
+          </div>
+          <div>
+            <p className="text-[9px] font-black uppercase tracking-[0.35em] text-blue-300">
+              Admin Portal
+            </p>
+            <p className="text-xl font-black text-white mt-1 tracking-tight">
+              Bear Fast
+            </p>
           </div>
         </div>
-        <nav className="px-4 space-y-2 flex-1">
-          <button
-            onClick={() => setActivePanel('cod')}
-            className={`w-full flex items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold transition-colors ${
-              activePanel === 'cod'
-                ? 'bg-white/10 text-white'
-                : 'text-white hover:bg-white/5'
-            }`}>
-            <Users className="h-4 w-4" />
-            COD Accounts
-          </button>
-          <button
-            onClick={() => setActivePanel('bookings')}
-            className={`w-full flex items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold transition-colors ${
-              activePanel === 'bookings'
-                ? 'bg-white/10 text-white'
-                : 'text-white hover:bg-white/5'
-            }`}>
-            <Truck className="h-4 w-4" />
-            Non COD
-          </button>
-          <button
-            onClick={() => setActivePanel('riders')}
-            className={`w-full flex items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold transition-colors ${
-              activePanel === 'riders'
-                ? 'bg-white/10 text-white'
-                : 'text-white hover:bg-white/5'
-            }`}>
-            <UserCircle2 className="h-4 w-4" />
-            Riders
-          </button>
-          <button
-            onClick={() => setActivePanel('receipts')}
-            className={`w-full flex items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold transition-colors ${
-              activePanel === 'receipts'
-                ? 'bg-white/10 text-white'
-                : 'text-white hover:bg-white/5'
-            }`}>
-            <FileText className="h-4 w-4" />
-            Delivery Receipts
-          </button>
-          <button
-            onClick={() => setActivePanel('slips')}
-            className={`w-full flex items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold transition-colors ${
-              activePanel === 'slips'
-                ? 'bg-white/10 text-white'
-                : 'text-white hover:bg-white/5'
-            }`}>
-            <FileText className="h-4 w-4" />
-            Booking Slip
-          </button>
-          <button
-            onClick={() => setActivePanel('complaints')}
-            className={`w-full flex items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold transition-colors ${
-              activePanel === 'complaints'
-                ? 'bg-white/10 text-white'
-                : 'text-white hover:bg-white/5'
-            }`}>
-            <MessageSquare className="h-4 w-4" />
-            Complaints
-          </button>
-          <button
-            onClick={() => setActivePanel('rider-history')}
-            className={`w-full flex items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold transition-colors ${
-              activePanel === 'rider-history'
-                ? 'bg-white/10 text-white'
-                : 'text-white hover:bg-white/5'
-            }`}>
-            <History className="h-4 w-4" />
-            Rider History
-          </button>
+        
+        {/* Navigation */}
+        <nav className="px-4 py-6 space-y-1.5 flex-1 overflow-y-auto">
+          {visiblePanels.map((item) => {
+            const Icon = item.icon;
+            const isActive = activePanel === item.key;
+            return (
+              <button
+                key={item.key}
+                onClick={() => {
+                  setActivePanel(item.key as typeof activePanel);
+                  setIsMobileSidebarOpen(false);
+                }}
+                className={`w-full flex items-center gap-3.5 rounded-xl px-5 py-3.5 text-sm font-bold transition-all duration-300 group relative overflow-hidden ${
+                  isActive
+                    ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white shadow-lg shadow-blue-600/30 scale-[1.02]'
+                    : 'text-slate-400 hover:bg-white/5 hover:text-white'
+                }`}>
+                {isActive && (
+                  <div className="absolute left-0 top-0 h-full w-1 bg-white/50 rounded-r-full" />
+                )}
+                <Icon className={`h-5 w-5 transition-all duration-300 ${isActive ? 'scale-110' : 'group-hover:scale-110'}`} />
+                <span className="tracking-tight">{item.label}</span>
+                {isActive && (
+                  <div className="ml-auto h-2 w-2 rounded-full bg-white/80 animate-pulse" />
+                )}
+              </button>
+            );
+          })}
         </nav>
+
+        {/* User Profile & Logout */}
+        <div className="p-5 border-t border-white/10 bg-black/20">
+          <div className="flex items-center gap-3 px-2 mb-4 p-3 rounded-xl bg-white/5">
+            <div className="h-11 w-11 rounded-xl bg-gradient-to-br from-blue-500 to-purple-600 flex items-center justify-center border-2 border-white/20 shadow-lg">
+              <UserCircle2 className="h-6 w-6 text-white" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-xs font-bold text-white truncate">{authUser?.email?.split('@')[0] || 'Admin'}</p>
+              <p className="text-[10px] text-blue-300 truncate font-semibold uppercase tracking-wider">{portalAccess.role || 'Super Admin'}</p>
+            </div>
+          </div>
+          <button
+            onClick={handleLogout}
+            className="w-full flex items-center gap-3 rounded-xl px-5 py-3.5 text-sm font-bold text-rose-400 hover:bg-rose-500/10 hover:text-rose-300 transition-all duration-300 group active:scale-95 border border-transparent hover:border-rose-500/20">
+            <XCircle className="h-5 w-5 transition-transform group-hover:rotate-12" />
+            <span className="tracking-tight">Sign Out</span>
+          </button>
+        </div>
       </aside>
 
-      <div className="lg:pl-64">
-        <header className="sticky top-0 z-40 border-b border-slate-200 bg-white/80 backdrop-blur">
-          <div className="px-4 sm:px-6 lg:px-10 py-4 flex flex-wrap items-center gap-4">
-            <div className="relative flex-1 min-w-[220px]">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+      <div className="lg:pl-72 flex flex-col min-h-screen">
+        {/* Enhanced Header */}
+        <header className="sticky top-0 z-40 border-b border-slate-200/60 bg-white/75 backdrop-blur-2xl px-4 sm:px-6 lg:px-10 py-3 sm:py-4 transition-all duration-300 shadow-sm">
+          <div className="flex items-center justify-between gap-3 sm:gap-4 max-w-[1600px] mx-auto">
+            <button 
+              onClick={() => setIsMobileSidebarOpen(true)}
+              className="lg:hidden p-2.5 sm:p-3 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 transition-all active:scale-95 shadow-sm flex-shrink-0"
+            >
+              <LayoutGrid className="h-5 w-5 sm:h-6 sm:w-6" />
+            </button>
+
+            {/* Search Bar */}
+            <div className="relative flex-1 max-w-xl sm:max-w-2xl group min-w-0">
+              <Search className="absolute left-3 sm:left-5 top-1/2 -translate-y-1/2 h-4 w-4 sm:h-5 sm:w-5 text-slate-400 group-focus-within:text-blue-500 transition-colors" />
               <input
                 type="text"
                 value={
@@ -2023,6 +2819,8 @@ export function Admin() {
                       ? slipQuery
                       : activePanel === 'complaints'
                         ? complaintsQuery
+                        : activePanel === 'security'
+                          ? securityQuery
                         : query
                 }
                 onChange={(e) =>
@@ -2036,161 +2834,207 @@ export function Admin() {
                       ? setSlipQuery(e.target.value)
                       : activePanel === 'complaints'
                         ? setComplaintsQuery(e.target.value)
+                        : activePanel === 'security'
+                          ? setSecurityQuery(e.target.value)
                         : setQuery(e.target.value)
                 }
                 placeholder={
                   activePanel === 'cod'
-                    ? 'Search merchants, email, phone...'
+                    ? 'Search merchants...'
                     : activePanel === 'riders' || activePanel === 'rider-history'
-                      ? 'Search riders, CNIC, phone...'
+                      ? 'Search riders...'
                       : activePanel === 'receipts'
-                        ? 'Search receipts, tracking, rider, receiver...'
+                        ? 'Search receipts...'
                     : activePanel === 'slips'
-                      ? 'Search slips, tracking, sender, receiver...'
+                      ? 'Search slips...'
                       : activePanel === 'complaints'
-                        ? 'Search complaints, merchant, email...'
+                        ? 'Search complaints...'
+                        : activePanel === 'security'
+                          ? 'Search city or email...'
                         : 'Search tracking ID...'
                 }
-                className="w-full rounded-2xl border border-slate-200 bg-white/80 px-10 py-2.5 text-sm text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="w-full rounded-xl border-2 border-slate-200 bg-slate-50/50 pl-10 sm:pl-14 pr-4 py-2.5 sm:py-3.5 text-xs sm:text-sm text-slate-700 placeholder:text-slate-400 focus:outline-none focus:ring-4 focus:ring-blue-500/10 focus:border-blue-500 focus:bg-white transition-all shadow-sm"
               />
             </div>
-            <button
-              onClick={() => navigate('/alerts?scope=admin')}
-              className="h-10 w-10 rounded-2xl border border-slate-200 bg-white/80 text-slate-500 hover:text-slate-700 hover:border-slate-300 transition">
-              <Bell className="h-4 w-4 mx-auto" />
-            </button>
+            
+            {/* Action Buttons */}
+            <div className="flex items-center gap-2 sm:gap-3 flex-shrink-0">
+              {isOwnerPortal && (
+                <button
+                  onClick={() => navigate('/alerts?scope=admin')}
+                  className="relative h-10 w-10 sm:h-12 sm:w-12 rounded-xl border-2 border-slate-200 bg-white text-slate-600 hover:text-blue-600 hover:border-blue-300 hover:bg-blue-50 transition-all duration-300 group shadow-sm active:scale-95"
+                >
+                  <Bell className="h-4 w-4 sm:h-5 sm:w-5 mx-auto group-hover:scale-110 transition-transform" />
+                  {liveNotifications.length > 0 && (
+                    <span className="absolute top-1.5 right-1.5 sm:top-2 sm:right-2 h-2.5 w-2.5 sm:h-3 sm:w-3 rounded-full bg-red-500 ring-2 ring-white animate-pulse" />
+                  )}
+                </button>
+              )}
+              <div className="hidden sm:flex h-10 w-10 lg:h-12 lg:w-12 rounded-xl bg-gradient-to-br from-slate-100 to-slate-200 items-center justify-center border-2 border-slate-200 shadow-sm">
+                <UserCircle2 className="h-5 w-5 lg:h-7 lg:w-7 text-slate-700" />
+              </div>
+            </div>
           </div>
         </header>
 
-        <main className="px-3 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-6 sm:space-y-8 break-words">
+        <main className="flex-1 px-4 sm:px-6 lg:px-10 py-4 sm:py-6 lg:py-10 max-w-7xl mx-auto w-full">
           {(bookingsLoadError ||
             codAccountsLoadError ||
             fundRequestsLoadError ||
+            payoutRequestsLoadError ||
             complaintsLoadError ||
             ridersLoadError ||
             actionError) && (
-            <section className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 shadow-sm">
-              {bookingsLoadError && <div>{bookingsLoadError}</div>}
-              {codAccountsLoadError && <div>{codAccountsLoadError}</div>}
-              {fundRequestsLoadError && <div>{fundRequestsLoadError}</div>}
-              {complaintsLoadError && <div>{complaintsLoadError}</div>}
-              {ridersLoadError && <div>{ridersLoadError}</div>}
-              {actionError && <div>{actionError}</div>}
+            <section className="rounded-2xl border border-rose-200 bg-rose-50/50 backdrop-blur-sm px-5 py-4 text-sm text-rose-700 shadow-sm mb-8 flex items-start gap-3">
+              <AlertTriangle className="h-5 w-5 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                {bookingsLoadError && <div>{bookingsLoadError}</div>}
+                {codAccountsLoadError && <div>{codAccountsLoadError}</div>}
+                {fundRequestsLoadError && <div>{fundRequestsLoadError}</div>}
+                {payoutRequestsLoadError && <div>{payoutRequestsLoadError}</div>}
+                {complaintsLoadError && <div>{complaintsLoadError}</div>}
+                {ridersLoadError && <div>{ridersLoadError}</div>}
+                {actionError && <div>{actionError}</div>}
+              </div>
             </section>
           )}
+
+          {/* Enhanced Color-Coded Notifications */}
           {liveNotifications.length > 0 && (
-            <section className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 shadow-sm space-y-2">
-              {liveNotifications.map((notice) => (
-                <div
-                  key={notice.id}
-                  className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <span className="font-semibold">{notice.title}</span>{' '}
-                    <span className="text-emerald-700">{notice.detail}</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {notice.accountId && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActivePanel('cod');
-                          setSelectedAccountId(notice.accountId || null);
-                          dismissNotification(notice);
-                        }}
-                        className="px-3 py-1.5 rounded-full bg-white text-emerald-700 text-xs font-semibold border border-emerald-200 hover:bg-emerald-100">
-                        Open Profile
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => dismissNotification(notice)}
-                      className="text-xs text-emerald-700 hover:text-emerald-900">
-                      Dismiss
-                    </button>
-                  </div>
+            <section className="mb-8 space-y-3">
+              <div className="flex items-center gap-2 mb-4">
+                <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-blue-500 to-blue-600 flex items-center justify-center shadow-lg shadow-blue-500/30">
+                  <Bell className="h-4 w-4 text-white" />
                 </div>
-              ))}
+                <p className="text-sm font-black uppercase tracking-[0.15em] text-slate-900">
+                  Live Notifications
+                </p>
+                <span className="ml-auto px-3 py-1 rounded-full bg-blue-100 text-blue-700 text-xs font-bold">
+                  {liveNotifications.length} new
+                </span>
+              </div>
+              <div className="grid gap-3">
+                {liveNotifications.map((notice) => {
+                  // Color coding based on notification type
+                  const getColorScheme = (type: string) => {
+                    switch(type) {
+                      case 'booking':
+                        return {
+                          bg: 'from-blue-50 to-white',
+                          border: 'border-blue-200',
+                          iconBg: 'bg-blue-100',
+                          iconColor: 'text-blue-600',
+                          text: 'text-blue-700',
+                          btn: 'from-blue-600 to-blue-500 hover:from-blue-700 hover:to-blue-600',
+                          icon: Package
+                        };
+                      case 'fund':
+                        return {
+                          bg: 'from-emerald-50 to-white',
+                          border: 'border-emerald-200',
+                          iconBg: 'bg-emerald-100',
+                          iconColor: 'text-emerald-600',
+                          text: 'text-emerald-700',
+                          btn: 'from-emerald-600 to-emerald-500 hover:from-emerald-700 hover:to-emerald-600',
+                          icon: DollarSign
+                        };
+                      case 'payout':
+                        return {
+                          bg: 'from-purple-50 to-white',
+                          border: 'border-purple-200',
+                          iconBg: 'bg-purple-100',
+                          iconColor: 'text-purple-600',
+                          text: 'text-purple-700',
+                          btn: 'from-purple-600 to-purple-500 hover:from-purple-700 hover:to-purple-600',
+                          icon: Wallet
+                        };
+                      default:
+                        return {
+                          bg: 'from-slate-50 to-white',
+                          border: 'border-slate-200',
+                          iconBg: 'bg-slate-100',
+                          iconColor: 'text-slate-600',
+                          text: 'text-slate-700',
+                          btn: 'from-slate-600 to-slate-500 hover:from-slate-700 hover:to-slate-600',
+                          icon: Bell
+                        };
+                    }
+                  };
+                  
+                  const colors = getColorScheme(notice.type);
+                  const IconComponent = colors.icon;
+                  
+                  return (
+                    <div
+                      key={notice.id}
+                      className={`flex items-center justify-between gap-4 p-5 rounded-2xl bg-gradient-to-r ${colors.bg} border-2 ${colors.border} shadow-sm hover:shadow-md transition-all duration-200 animate-in fade-in slide-in-from-top-2`}>
+                      <div className="flex items-center gap-4">
+                        <div className={`h-12 w-12 rounded-xl ${colors.iconBg} flex items-center justify-center ${colors.iconColor} shadow-md border border-white/50`}>
+                          <IconComponent className="h-5 w-5" />
+                        </div>
+                        <div>
+                          <p className="text-sm font-bold text-slate-900">{notice.title}</p>
+                          <p className={`text-xs ${colors.text} mt-1 font-medium`}>{notice.detail}</p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {notice.accountId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActivePanel('cod');
+                              setSelectedAccountId(notice.accountId || null);
+                              dismissNotification(notice);
+                            }}
+                            className={`px-5 py-2.5 rounded-xl bg-gradient-to-r ${colors.btn} text-white text-xs font-bold transition-all shadow-md hover:shadow-lg active:scale-95`}>
+                            View Details
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => dismissNotification(notice)}
+                          className="p-2.5 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-all">
+                          <XCircle className="h-5 w-5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </section>
           )}
-          <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
-            <div className="flex flex-wrap items-center gap-3">
-              {activePanel === 'cod' ? (
+
+          {/* Enhanced Page Header */}
+          <div className="mb-10 flex flex-col sm:flex-row sm:items-center justify-between gap-5">
+            <div>
+              <h1 className="text-3xl sm:text-4xl font-black text-slate-900 tracking-tight">
+                {visiblePanels.find(p => p.key === activePanel)?.label}
+              </h1>
+              <p className="text-sm text-slate-600 mt-2 font-medium">
+                Manage and monitor all {visiblePanels.find(p => p.key === activePanel)?.label.toLowerCase()}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {isOwnerPortal && activePanel === 'cod' ? (
                 <button
                   onClick={handleCodClear}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 text-white hover:bg-slate-800 transition-colors text-sm font-semibold shadow-lg shadow-slate-900/10">
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-slate-900 text-white hover:bg-slate-800 transition-all text-sm font-bold shadow-lg shadow-slate-900/20 active:scale-95">
                   <Trash2 className="w-4 h-4" />
-                  Clear COD Accounts
+                  Clear Accounts
                 </button>
-              ) : activePanel === 'bookings' ? (
+              ) : isOwnerPortal && activePanel === 'bookings' ? (
                 <button
                   onClick={handleClear}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 text-white hover:bg-slate-800 transition-colors text-sm font-semibold shadow-lg shadow-slate-900/10">
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-slate-900 text-white hover:bg-slate-800 transition-all text-sm font-bold shadow-lg shadow-slate-900/20 active:scale-95">
                   <Trash2 className="w-4 h-4" />
                   Clear Bookings
                 </button>
-              ) : activePanel === 'riders' ? (
-                <button
-                  onClick={() =>
-                    requestConfirm(
-                      'Clear Riders',
-                      'This will permanently delete all rider applications.',
-                      handleRiderClear,
-                      'Clear Riders'
-                    )
-                  }
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 text-white hover:bg-slate-800 transition-colors text-sm font-semibold shadow-lg shadow-slate-900/10">
-                  <Trash2 className="w-4 h-4" />
-                  Clear Riders
-                </button>
               ) : null}
-            <button
-              onClick={handleLogout}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-red-600 text-white hover:bg-red-700 transition-colors text-sm font-semibold shadow-lg shadow-red-600/25 border border-transparent focus:outline-none focus:ring-0 focus-visible:ring-0">
-              Logout
-            </button>
-            </div>
           </div>
-
-          {pendingFundRequests.length > 0 && (
-            <section className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 shadow-sm">
-              Fund request received from{' '}
-              <span className="font-semibold">
-                {pendingFundRequests[0].companyName || 'Merchant'}
-              </span>{' '}
-              (ID: {pendingFundRequests[0].accountId}). Open the user profile to
-              review and approve.
-            </section>
-          )}
-
-          <div className="lg:hidden grid grid-cols-4 sm:grid-cols-7 gap-2 rounded-2xl border border-slate-200 bg-white/80 p-2 shadow-sm">
-            {[
-              { key: 'cod', label: 'COD', icon: Users },
-              { key: 'bookings', label: 'Non COD', icon: Truck },
-              { key: 'riders', label: 'Riders', icon: UserCircle2 },
-              { key: 'receipts', label: 'Receipts', icon: FileText },
-              { key: 'slips', label: 'Slips', icon: FileText },
-              { key: 'complaints', label: 'Complaints', icon: MessageSquare },
-              { key: 'rider-history', label: 'History', icon: History }
-            ].map((item) => {
-              const isActive = activePanel === item.key;
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.key}
-                  onClick={() => setActivePanel(item.key as typeof activePanel)}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`flex flex-col items-center justify-center gap-1 rounded-2xl px-2 py-2 text-[10px] font-semibold transition ${
-                    isActive
-                      ? 'bg-gradient-to-r from-slate-900 to-slate-800 text-white shadow-sm'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}>
-                  <Icon className="h-4 w-4" />
-                  <span className="leading-none">{item.label}</span>
-                </button>
-              );
-            })}
-          </div>
-          {activePanel === 'cod' ? (
+        </div>
+          {isLocalDeliveryPanel ? (
+            <LocalDeliveryBookings mode="admin" />
+          ) : activePanel === 'cod' ? (
             selectedAccount ? (
               <div className="space-y-8">
                 <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
@@ -2415,6 +3259,101 @@ export function Admin() {
                     </div>
                   </section>
                 )}
+                {selectedPayoutRequests.length > 0 && (
+                  <section className="rounded-3xl border border-emerald-200 bg-emerald-50/60 p-6 shadow-sm">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div>
+                        <p className="text-xs font-semibold uppercase tracking-[0.35em] text-emerald-700">
+                          COD Payout Request
+                        </p>
+                        <h2 className="text-2xl font-semibold text-slate-900 mt-2">
+                          Office Handover Pending
+                        </h2>
+                        <p className="text-sm text-slate-600 mt-2">
+                          Confirm once COD payment has been handed over to the merchant.
+                        </p>
+                      </div>
+                      <div className="rounded-2xl bg-white/80 border border-emerald-200 px-4 py-2 text-xs font-semibold text-emerald-700">
+                        Action Required
+                      </div>
+                    </div>
+                    <div className="mt-5 grid gap-4">
+                      {selectedPayoutRequests.map((request) => (
+                        <div
+                          key={request.id}
+                          className={`rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm ${
+                            isHighlighted(request.accountId)
+                              ? 'ring-2 ring-emerald-200 animate-pulse'
+                              : ''
+                          }`}>
+                          <div className="flex flex-wrap items-start justify-between gap-4">
+                            <div>
+                              <p className="text-lg font-semibold text-slate-900">
+                                {request.companyName || 'Merchant'}
+                              </p>
+                              <p className="text-xs text-slate-500 mt-1">
+                                Account ID: {request.accountId}
+                              </p>
+                              <p className="text-xs text-slate-500">
+                                Requested: {formatDateTime(request.createdAt)}
+                              </p>
+                              <p className="text-xs text-slate-500">
+                                Contact: {request.contactName || '-'} • {request.phone || '-'}
+                              </p>
+                            </div>
+                            <div className="text-right">
+                              <p className="text-xs uppercase tracking-[0.3em] text-emerald-700">
+                                Amount
+                              </p>
+                              <p className="text-2xl font-black text-slate-900 mt-1">
+                                Rs. {formatAmount(request.amount)}
+                              </p>
+                              <p className="text-xs text-slate-500 mt-1">
+                                {request.shipmentCount} COD shipments
+                              </p>
+                            </div>
+                          </div>
+                          <div className="mt-4 grid gap-2 text-xs text-slate-600 sm:grid-cols-2 lg:grid-cols-3">
+                            <div>Bank: {request.bankName || '-'}</div>
+                            <div>Title: {request.accountTitle || '-'}</div>
+                            <div>Account: {request.accountNumber || '-'}</div>
+                            <div>IBAN: {request.iban || '-'}</div>
+                            <div>CNIC: {request.cnic || '-'}</div>
+                            <div>Email: {request.email || '-'}</div>
+                          </div>
+                          <div className="mt-4 flex flex-wrap gap-2">
+                            <button
+                              onClick={() =>
+                                requestConfirm(
+                                  'Confirm COD handover',
+                                  `Mark Rs. ${formatAmount(request.amount)} as paid to the merchant?`,
+                                  () => handleApprovePayoutRequest(request),
+                                  'Approve & Mark Paid'
+                                )
+                              }
+                              className="inline-flex items-center gap-2 rounded-full bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700">
+                              <BadgeCheck className="h-4 w-4" />
+                              Approve & Mark Paid
+                            </button>
+                            <button
+                              onClick={() =>
+                                requestConfirm(
+                                  'Reject payout request',
+                                  `Reject payout request of Rs. ${formatAmount(request.amount)}?`,
+                                  () => handleRejectPayoutRequest(request),
+                                  'Reject Request'
+                                )
+                              }
+                              className="inline-flex items-center gap-2 rounded-full border border-rose-200 bg-rose-50 px-4 py-2 text-sm font-semibold text-rose-700 hover:bg-rose-100">
+                              <XCircle className="h-4 w-4" />
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
                 <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
@@ -2453,6 +3392,18 @@ export function Admin() {
                         label: 'Total COD Collected',
                         value: `Rs. ${formatAmount(transactionTotals.cod)}`,
                         icon: Wallet,
+                        points: codPoints
+                      },
+                      {
+                        label: 'Office Settlement Due',
+                        value: `Rs. ${formatAmount(selectedMetrics.officeSettlementAmount)}`,
+                        icon: Clock,
+                        points: codPoints
+                      },
+                      {
+                        label: 'Paid Out COD',
+                        value: `Rs. ${formatAmount(selectedMetrics.paidOutAmount)}`,
+                        icon: BadgeCheck,
                         points: codPoints
                       },
                       {
@@ -2858,9 +3809,38 @@ export function Admin() {
                         Complete shipment record for this merchant
                       </p>
                     </div>
-                    <div className="flex items-center gap-2 text-sm text-slate-500">
-                      <Calendar className="h-4 w-4" />
-                      {filteredParcels.length} parcels
+                    <div className="flex flex-wrap items-center gap-2 text-sm text-slate-500">
+                      <div className="flex items-center gap-2">
+                        <Calendar className="h-4 w-4" />
+                        {filteredParcels.length} parcels
+                      </div>
+                      <button
+                        type="button"
+                        disabled={
+                          isDeletingMerchantParcels || selectedBookings.length === 0
+                        }
+                        onClick={() =>
+                          requestConfirm(
+                            'Delete Merchant Parcel History',
+                            `Delete all ${selectedBookings.length} parcels for ${selectedAccount.companyName || 'this merchant'}? This action cannot be undone.`,
+                            () => {
+                              handleDeleteMerchantParcelHistory().catch(
+                                () => undefined
+                              );
+                            },
+                            'Delete All'
+                          )
+                        }
+                        className={`inline-flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+                          isDeletingMerchantParcels || selectedBookings.length === 0
+                            ? 'cursor-not-allowed bg-slate-100 text-slate-400'
+                            : 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100'
+                        }`}>
+                        <Trash2 className="h-4 w-4" />
+                        {isDeletingMerchantParcels
+                          ? 'Deleting...'
+                          : 'Delete history'}
+                      </button>
                     </div>
                   </div>
 
@@ -2951,6 +3931,9 @@ export function Admin() {
                                 </div>
                                 <p className="text-sm text-slate-600 mt-2 break-words">
                                   {booking.senderCity} → {booking.receiverCity}
+                                </p>
+                                <p className="text-xs text-emerald-700 mt-1 break-words font-semibold">
+                                  Parcel Code: {booking.parcelCode || '-'}
                                 </p>
                                 <div className="mt-2 text-xs text-slate-500">
                                   Created {formatDate(booking.createdAt)} •{' '}
@@ -3147,9 +4130,6 @@ export function Admin() {
                       <h2 className="text-3xl lg:text-4xl font-semibold text-slate-900 mt-2">
                         COD Control Center
                       </h2>
-                      <p className="text-sm text-slate-500 mt-2">
-                        Manage COD merchants, approvals, and settlement activity.
-                      </p>
                     </>
                   )}
                 </div>
@@ -3236,83 +4216,62 @@ export function Admin() {
                   ))}
                 </section>
               )}
-              <section className="grid gap-6 md:grid-cols-2 xl:grid-cols-4">
-                <div className="relative overflow-hidden rounded-2xl bg-white border border-slate-200 p-5 shadow-sm transition hover:shadow-lg hover:-translate-y-1 animate-fade-up">
-                  <div className="flex items-start justify-between gap-4">
-                    <div>
-                      <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                        Total Merchants
-                      </p>
-                      <p className="text-2xl font-semibold text-slate-900 mt-2">
-                        {codCounts.all}
-                      </p>
-                      <p className="text-xs text-slate-500 mt-2">
-                        Active COD accounts
-                      </p>
+                <section className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+                  {[
+                    {
+                      label: 'Total Merchants',
+                      value: codCounts.all,
+                      icon: Users,
+                      color: 'blue',
+                      gradient: 'from-blue-600 to-indigo-700',
+                      lightColor: 'bg-blue-50 text-blue-600'
+                    },
+                    {
+                      label: 'Wallet Balance',
+                      value: `Rs. ${formatAmount(totalCodBalance)}`,
+                      icon: Wallet,
+                      color: 'emerald',
+                      gradient: 'from-emerald-500 to-teal-600',
+                      lightColor: 'bg-emerald-50 text-emerald-600'
+                    },
+                    {
+                      label: 'Pending Review',
+                      value: codCounts.pending,
+                      icon: Clock,
+                      color: 'amber',
+                      gradient: 'from-amber-500 to-orange-600',
+                      lightColor: 'bg-amber-50 text-amber-600'
+                    },
+                    {
+                      label: 'Approved',
+                      value: codCounts.approved,
+                      icon: CheckCircle2,
+                      color: 'indigo',
+                      gradient: 'from-indigo-500 to-purple-600',
+                      lightColor: 'bg-indigo-50 text-indigo-600'
+                    }
+                  ].map((item) => (
+                    <div 
+                      key={item.label}
+                      className="group relative overflow-hidden rounded-[2.5rem] bg-white border border-slate-200/60 p-8 shadow-sm transition-all duration-500 hover:shadow-2xl hover:-translate-y-2"
+                    >
+                      <div className={`absolute top-0 right-0 -mr-12 -mt-12 h-40 w-40 rounded-full bg-slate-50 opacity-0 group-hover:opacity-100 transition-all duration-700 group-hover:scale-150`} />
+                      <div className="relative flex items-center justify-between z-10">
+                        <div className="space-y-3">
+                          <p className="text-[10px] font-black uppercase tracking-[0.3em] text-slate-400 group-hover:text-blue-500 transition-colors">
+                            {item.label}
+                          </p>
+                          <p className="text-3xl font-black text-slate-900 tracking-tighter leading-none">
+                            {item.value}
+                          </p>
+                        </div>
+                        <div className={`h-16 w-16 rounded-[1.25rem] flex items-center justify-center shadow-lg shadow-slate-200 transition-all duration-500 group-hover:scale-110 group-hover:rotate-6 ${item.lightColor} group-hover:bg-gradient-to-br ${item.gradient} group-hover:text-white group-hover:shadow-xl`}>
+                          <item.icon className="h-8 w-8" />
+                        </div>
+                      </div>
                     </div>
-                    <div className="h-12 w-12 rounded-2xl bg-slate-900/10 text-slate-900 flex items-center justify-center">
-                      <Users className="h-5 w-5" />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="relative overflow-hidden rounded-2xl bg-white border border-slate-200 p-5 shadow-sm transition hover:shadow-lg hover:-translate-y-1 animate-fade-up">
-                  <div className="flex items-start justify-between gap-4">
-                    <div>
-                      <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                        Total Wallet Balance
-                      </p>
-                      <p className="text-2xl font-semibold text-slate-900 mt-2">
-                        Rs. {formatAmount(totalCodBalance)}
-                      </p>
-                      <p className="text-xs text-slate-500 mt-2">
-                        Plan fees collected
-                      </p>
-                    </div>
-                    <div className="h-12 w-12 rounded-2xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center">
-                      <Wallet className="h-5 w-5" />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="relative overflow-hidden rounded-2xl bg-white border border-slate-200 p-5 shadow-sm transition hover:shadow-lg hover:-translate-y-1 animate-fade-up">
-                  <div className="flex items-start justify-between gap-4">
-                    <div>
-                      <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                        Pending Review
-                      </p>
-                      <p className="text-2xl font-semibold text-slate-900 mt-2">
-                        {codCounts.pending}
-                      </p>
-                      <p className="text-xs text-slate-500 mt-2">
-                        Awaiting approval
-                      </p>
-                    </div>
-                    <div className="h-12 w-12 rounded-2xl bg-amber-400/15 text-amber-500 flex items-center justify-center">
-                      <Clock className="h-5 w-5" />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="relative overflow-hidden rounded-2xl bg-white border border-slate-200 p-5 shadow-sm transition hover:shadow-lg hover:-translate-y-1 animate-fade-up">
-                  <div className="flex items-start justify-between gap-4">
-                    <div>
-                      <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                        Approved Merchants
-                      </p>
-                      <p className="text-2xl font-semibold text-slate-900 mt-2">
-                        {codCounts.approved}
-                      </p>
-                      <p className="text-xs text-slate-500 mt-2">
-                        Active & verified
-                      </p>
-                    </div>
-                    <div className="h-12 w-12 rounded-2xl bg-emerald-500/15 text-emerald-600 flex items-center justify-center">
-                      <CheckCircle2 className="h-5 w-5" />
-                    </div>
-                  </div>
-                </div>
-              </section>
+                  ))}
+                </section>
 
               <section className="grid gap-6 lg:grid-cols-3">
                 <div className="lg:col-span-2 rounded-2xl bg-white border border-slate-200 p-6 shadow-sm">
@@ -3397,82 +4356,36 @@ export function Admin() {
                 </div>
               </section>
 
-              <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-                <button
-                  onClick={() => setCodStatusFilter('all')}
-                  className={`group rounded-2xl border p-4 text-left transition-all hover:-translate-y-1 ${
-                    codStatusFilter === 'all'
-                      ? 'bg-slate-900 text-white border-slate-900 shadow-lg shadow-slate-900/10'
-                      : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
-                  }`}>
-                  <div className="flex items-center justify-between text-xs uppercase tracking-[0.2em]">
-                    All
-                    <LayoutGrid className="h-4 w-4" />
-                  </div>
-                  <div className="text-2xl font-semibold mt-2">
-                    {codCounts.all}
-                  </div>
-                </button>
-                <button
-                  onClick={() => setCodStatusFilter('pending')}
-                  className={`group rounded-2xl border p-4 text-left transition-all hover:-translate-y-1 ${
-                    codStatusFilter === 'pending'
-                      ? 'bg-amber-500 text-white border-amber-500 shadow-lg shadow-amber-200'
-                      : 'bg-white text-slate-700 border-slate-200 hover:border-amber-200'
-                  }`}>
-                  <div className="flex items-center justify-between text-xs uppercase tracking-[0.2em]">
-                    Pending
-                    <Clock className="h-4 w-4" />
-                  </div>
-                  <div className="text-2xl font-semibold mt-2">
-                    {codCounts.pending}
-                  </div>
-                </button>
-                <button
-                  onClick={() => setCodStatusFilter('approved')}
-                  className={`group rounded-2xl border p-4 text-left transition-all hover:-translate-y-1 ${
-                    codStatusFilter === 'approved'
-                      ? 'bg-emerald-500 text-white border-emerald-500 shadow-lg shadow-emerald-200'
-                      : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-200'
-                  }`}>
-                  <div className="flex items-center justify-between text-xs uppercase tracking-[0.2em]">
-                    Approved
-                    <CheckCircle2 className="h-4 w-4" />
-                  </div>
-                  <div className="text-2xl font-semibold mt-2">
-                    {codCounts.approved}
-                  </div>
-                </button>
-                <button
-                  onClick={() => setCodStatusFilter('suspended')}
-                  className={`group rounded-2xl border p-4 text-left transition-all hover:-translate-y-1 ${
-                    codStatusFilter === 'suspended'
-                      ? 'bg-slate-700 text-white border-slate-700 shadow-lg shadow-slate-300'
-                      : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
-                  }`}>
-                  <div className="flex items-center justify-between text-xs uppercase tracking-[0.2em]">
-                    Suspended
-                    <XCircle className="h-4 w-4" />
-                  </div>
-                  <div className="text-2xl font-semibold mt-2">
-                    {codCounts.suspended}
-                  </div>
-                </button>
-                <button
-                  onClick={() => setCodStatusFilter('rejected')}
-                  className={`group rounded-2xl border p-4 text-left transition-all hover:-translate-y-1 ${
-                    codStatusFilter === 'rejected'
-                      ? 'bg-rose-500 text-white border-rose-500 shadow-lg shadow-rose-200'
-                      : 'bg-white text-slate-700 border-slate-200 hover:border-rose-200'
-                  }`}>
-                  <div className="flex items-center justify-between text-xs uppercase tracking-[0.2em]">
-                    Rejected
-                    <XCircle className="h-4 w-4" />
-                  </div>
-                  <div className="text-2xl font-semibold mt-2">
-                    {codCounts.rejected}
-                  </div>
-                </button>
+              <section className="grid gap-4 sm:grid-cols-3 lg:grid-cols-5">
+                {[
+                  { key: 'all', label: 'All', count: codCounts.all, icon: LayoutGrid, color: 'slate' },
+                  { key: 'pending', label: 'Pending', count: codCounts.pending, icon: Clock, color: 'amber' },
+                  { key: 'approved', label: 'Approved', count: codCounts.approved, icon: CheckCircle2, color: 'emerald' },
+                  { key: 'suspended', label: 'Suspended', count: codCounts.suspended, icon: AlertTriangle, color: 'rose' },
+                  { key: 'rejected', label: 'Rejected', count: codCounts.rejected, icon: XCircle, color: 'slate' }
+                ].map((item) => (
+                  <button
+                    key={item.key}
+                    onClick={() => setCodStatusFilter(item.key)}
+                    className={`group relative overflow-hidden rounded-2xl border p-5 text-left transition-all duration-300 hover:-translate-y-1 active:scale-95 ${
+                      codStatusFilter === item.key
+                        ? item.color === 'amber' ? 'bg-amber-500 text-white border-amber-500 shadow-lg shadow-amber-200' :
+                          item.color === 'emerald' ? 'bg-emerald-500 text-white border-emerald-500 shadow-lg shadow-emerald-200' :
+                          item.color === 'rose' ? 'bg-rose-500 text-white border-rose-500 shadow-lg shadow-rose-200' :
+                          'bg-slate-900 text-white border-slate-900 shadow-lg shadow-slate-900/20'
+                        : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:shadow-md'
+                    }`}>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-black uppercase tracking-[0.2em] opacity-80">
+                        {item.label}
+                      </span>
+                      <item.icon className={`h-4 w-4 transition-transform duration-300 ${codStatusFilter === item.key ? 'scale-110' : 'group-hover:scale-110 group-hover:rotate-12'}`} />
+                    </div>
+                    <div className="text-2xl font-black mt-3 tracking-tight">
+                      {item.count}
+                    </div>
+                  </button>
+                ))}
               </section>
 
               <section className="rounded-2xl border border-slate-200 bg-white/70 backdrop-blur p-4 shadow-sm">
@@ -3547,7 +4460,7 @@ export function Admin() {
                 </div>
               )}
 
-              <section className="grid gap-6 lg:grid-cols-2">
+              <section className="grid gap-8 lg:grid-cols-2">
                 {filteredCodAccounts.map((account, index) => {
                   const stats =
                     codBookingMap.get(account.id) ||
@@ -3566,257 +4479,107 @@ export function Admin() {
                       (a, b) => b[1] - a[1]
                     )[0]?.[0] || '-';
                   const highlightClass = isHighlighted(account.id)
-                    ? 'ring-2 ring-emerald-300 bg-emerald-50/40 animate-pulse'
+                    ? 'ring-4 ring-emerald-400/30 bg-emerald-50/20 animate-pulse'
                     : '';
                   return (
                     <div
                       key={account.id}
-                      style={{ animationDelay: `${index * 0.04}s` }}
-                      className={`rounded-3xl bg-white border border-slate-200 shadow-sm p-6 space-y-5 transition hover:shadow-xl hover:-translate-y-1 animate-fade-up overflow-hidden ${highlightClass}`}>
-                    <div className="flex flex-wrap items-start justify-between gap-4">
-                      <div className="min-w-0">
-                        <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                          Registration ID
-                        </p>
-                        <p className="text-base sm:text-lg font-semibold text-slate-900 mt-2 break-all">
-                          {account.id}
-                        </p>
-                        <div className="mt-3 flex flex-wrap items-center gap-2">
-                          <span className={planBadgeClass(account.planName)}>
-                            <BadgeCheck className="h-3.5 w-3.5 mr-1" />
-                            {account.planName} • Rs.{' '}
-                            {formatAmount(account.planTotal)}
-                          </span>
+                      className={`group relative overflow-hidden rounded-[2.5rem] bg-white border border-slate-200 shadow-sm p-8 space-y-7 transition-all duration-500 hover:shadow-2xl hover:-translate-y-2 ${highlightClass}`}>
+                      <div className="absolute top-0 right-0 -mr-16 -mt-16 h-48 w-48 rounded-full bg-slate-50 transition-transform duration-700 group-hover:scale-150" />
+                      
+                      <div className="relative flex items-start justify-between gap-6">
+                        <div className="space-y-2">
+                          <p className="text-[10px] font-black uppercase tracking-[0.4em] text-blue-500">
+                            Merchant ID: {account.id}
+                          </p>
+                          <h3 className="text-2xl font-black text-slate-900 tracking-tight leading-none">
+                            {account.companyName || 'Unnamed Merchant'}
+                          </h3>
+                          <div className="flex flex-wrap items-center gap-2 mt-4">
+                            <span className={planBadgeClass(account.planName)}>
+                              {account.planName}
+                            </span>
+                            <span className={`px-4 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest ${codStatusBadge[account.status]}`}>
+                              {statusLabel(account.status)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="h-16 w-16 rounded-3xl bg-slate-100 flex items-center justify-center text-slate-400 group-hover:bg-blue-600 group-hover:text-white transition-all duration-500 shadow-inner group-hover:rotate-6 group-hover:shadow-blue-500/20">
+                          <Building2 className="h-8 w-8" />
                         </div>
                       </div>
-                      <span
-                        className={`px-3 py-1 rounded-full text-xs font-semibold ${codStatusBadge[account.status]}`}>
-                        {account.status.toUpperCase()}
-                      </span>
-                    </div>
 
-                    <div className="grid gap-4 md:grid-cols-2">
-                      <div className="rounded-2xl border border-blue-100 bg-blue-50/70 p-4 break-words">
-                        <div className="flex items-center gap-2 text-sm font-semibold text-blue-700">
-                          <Building2 className="h-4 w-4" />
-                          Company
+                      <div className="relative grid grid-cols-2 gap-4">
+                        <div className="p-5 rounded-[1.5rem] bg-slate-50 border border-slate-100 shadow-sm group-hover:bg-white transition-colors duration-300">
+                          <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
+                            <MapPin className="h-3 w-3" /> City
+                          </p>
+                          <p className="text-sm font-black text-slate-800 mt-2">{account.city || '-'}</p>
                         </div>
-                        <p className="mt-3 text-sm text-slate-700">
-                          {account.companyName || '-'}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          {account.companyLegalName || '-'}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          {account.businessType || '-'}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          {account.website || '-'}
-                        </p>
-                      </div>
-                      <div className="rounded-2xl border border-violet-100 bg-violet-50/70 p-4 break-words">
-                        <div className="flex items-center gap-2 text-sm font-semibold text-violet-700">
-                          <Phone className="h-4 w-4" />
-                          Contact
+                        <div className="p-5 rounded-[1.5rem] bg-slate-50 border border-slate-100 shadow-sm group-hover:bg-white transition-colors duration-300">
+                          <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
+                            <Phone className="h-3 w-3" /> Phone
+                          </p>
+                          <p className="text-sm font-black text-slate-800 mt-2">{account.phone || '-'}</p>
                         </div>
-                        <p className="mt-3 text-sm text-slate-700">
-                          {account.contactName || '-'}
-                        </p>
-                        <p className="text-xs text-slate-500 flex items-center gap-1">
-                          <Phone className="h-3.5 w-3.5" />
-                          {account.phone || '-'}
-                        </p>
-                        <p className="text-xs text-slate-500 flex items-center gap-1">
-                          <Mail className="h-3.5 w-3.5" />
-                          {account.email || '-'}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          Alt: {account.altPhone || '-'}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          {account.address || '-'}
-                        </p>
                       </div>
-                    </div>
 
-                    {stats.total === 0 ? (
-                      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Plan
-                          </p>
-                          <p className="text-lg font-semibold text-slate-900 mt-2">
-                            {account.planName} • Rs.{' '}
-                            {formatAmount(account.planTotal)}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Created {formatDate(account.createdAt)}
-                          </p>
+                      <div className="relative grid grid-cols-3 gap-3">
+                        <div className="text-center p-3 rounded-2xl bg-slate-50/50">
+                          <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Orders</p>
+                          <p className="text-lg font-black text-slate-900 mt-1">{stats.total}</p>
                         </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Business
-                          </p>
-                          <p className="text-lg font-semibold text-slate-900 mt-2">
-                            {account.businessType || '-'}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {account.companyLegalName || '-'}
-                          </p>
+                        <div className="text-center p-3 rounded-2xl bg-slate-50/50">
+                          <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Delivered</p>
+                          <p className="text-lg font-black text-emerald-600 mt-1">{stats.delivered}</p>
                         </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Operations
-                          </p>
-                          <p className="text-lg font-semibold text-slate-900 mt-2">
-                            {account.city || '-'}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Monthly: {account.monthlyShipment || '-'}
-                          </p>
-                        </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Compliance
-                          </p>
-                          <p className="text-lg font-semibold text-slate-900 mt-2">
-                            CNIC: {account.cnic || '-'}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            NTN/GST: {maskValue(account.ntnGst || '')}
-                          </p>
+                        <div className="text-center p-3 rounded-2xl bg-slate-50/50">
+                          <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Pending</p>
+                          <p className="text-lg font-black text-amber-600 mt-1">{stats.pending}</p>
                         </div>
                       </div>
-                    ) : (
-                      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Orders
-                          </p>
-                          <p className="text-lg font-semibold text-slate-900 mt-2">
-                            {stats.total}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Pending: {stats.pending}
-                          </p>
-                        </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Delivered
-                          </p>
-                          <p className="text-lg font-semibold text-slate-900 mt-2">
-                            {stats.delivered}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Top: {topService}
-                          </p>
-                        </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Total Charges
-                          </p>
-                          <p className="text-lg font-semibold text-slate-900 mt-2">
-                            Rs. {formatAmount(stats.totalCharge)}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            COD: Rs. {formatAmount(stats.codTotal)}
-                          </p>
-                        </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Wallet
-                          </p>
-                          <p className="text-lg font-semibold text-slate-900 mt-2">
-                            Rs. {formatAmount(getDisplayWalletBalance(account))}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            City: {account.city || '-'}
-                          </p>
-                        </div>
-                      </div>
-                    )}
 
-                    <div className="grid gap-4 md:grid-cols-2">
-                      <div className="rounded-2xl border border-emerald-100 bg-emerald-50/70 p-4 break-words">
-                        <div className="flex items-center gap-2 text-sm font-semibold text-emerald-700">
-                          <BadgeCheck className="h-4 w-4" />
-                          Bank Details
+                      <div className="relative p-7 rounded-[2rem] bg-[#0F172A] text-white shadow-2xl shadow-slate-900/20 overflow-hidden group/wallet">
+                        <div className="absolute top-0 right-0 -mr-4 -mt-4 h-24 w-24 rounded-full bg-blue-500/10 blur-2xl group-hover/wallet:scale-150 transition-transform duration-700" />
+                        <div className="flex items-center justify-between relative z-10">
+                          <div className="space-y-2">
+                            <p className="text-[10px] font-black uppercase tracking-[0.3em] text-blue-400/80">Current Wallet Balance</p>
+                            <p className="text-3xl font-black tracking-tight flex items-baseline gap-1">
+                              <span className="text-sm font-bold text-blue-400">Rs.</span>
+                              {formatAmount(getDisplayWalletBalance(account))}
+                            </p>
+                          </div>
+                          <div className="h-14 w-14 rounded-2xl bg-white/5 flex items-center justify-center backdrop-blur-md border border-white/10">
+                            <Wallet className="h-7 w-7 text-blue-400" />
+                          </div>
                         </div>
-                        <p className="mt-3 text-xs text-slate-600">
-                          Bank: {account.bankName || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          Title: {account.accountTitle || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          Account: {account.accountNumber || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          IBAN: {account.iban || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          Swift: {account.swiftCode || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          Branch: {account.branchName || '-'}{' '}
-                          {account.branchCode || ''}
-                        </p>
                       </div>
-                      <div className="rounded-2xl border border-amber-100 bg-amber-50/70 p-4 break-words">
-                        <div className="flex items-center gap-2 text-sm font-semibold text-amber-700">
-                          <MapPin className="h-4 w-4" />
-                          Shipping Info
+
+                      <div className="relative flex flex-wrap items-center gap-3">
+                        <button
+                          onClick={() => {
+                            setSelectedAccountId(account.id);
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}
+                          className="flex-1 min-w-[140px] px-6 py-4 rounded-2xl bg-blue-600 text-white text-[11px] font-black uppercase tracking-[0.2em] shadow-lg shadow-blue-600/20 hover:bg-blue-500 hover:shadow-blue-500/40 transition-all active:scale-95">
+                          Open Profile
+                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => handleCodStatusChange(account.id, 'approved')}
+                            className="p-4 rounded-2xl bg-emerald-50 text-emerald-600 hover:bg-emerald-600 hover:text-white transition-all duration-300 shadow-sm hover:shadow-emerald-500/20"
+                            title="Approve">
+                            <BadgeCheck className="h-5 w-5" />
+                          </button>
+                          <button
+                            onClick={() => handleCodStatusChange(account.id, 'rejected')}
+                            className="p-4 rounded-2xl bg-rose-50 text-rose-600 hover:bg-rose-600 hover:text-white transition-all duration-300 shadow-sm hover:shadow-rose-500/20"
+                            title="Reject">
+                            <XCircle className="h-5 w-5" />
+                          </button>
                         </div>
-                        <p className="mt-3 text-xs text-slate-600">
-                          City: {account.city || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          Pickup: {account.pickupTimings || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          Monthly: {account.monthlyShipment || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          Instructions: {account.specialInstructions || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          Map Pin: {account.googleMapPin || '-'}
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          CNIC: {account.cnic || '-'}
-                        </p>
                       </div>
                     </div>
-
-                    <div className="flex flex-wrap gap-3">
-                      <button
-                        onClick={() => setSelectedAccountId(account.id)}
-                        className="w-full sm:w-auto px-4 py-2 rounded-xl text-sm font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition">
-                        Open Profile
-                      </button>
-                      <button
-                        onClick={() =>
-                          handleCodStatusChange(account.id, 'approved')
-                        }
-                        className="w-full sm:w-auto px-4 py-2 rounded-xl text-sm font-semibold text-white bg-gradient-to-r from-emerald-500 to-emerald-600 shadow-sm hover:shadow-md transition">
-                        Approve
-                      </button>
-                      <button
-                        onClick={() =>
-                          handleCodStatusChange(account.id, 'pending')
-                        }
-                        className="w-full sm:w-auto px-4 py-2 rounded-xl text-sm font-semibold text-white bg-gradient-to-r from-amber-400 to-orange-500 shadow-sm hover:shadow-md transition">
-                        Hold
-                      </button>
-                      <button
-                        onClick={() =>
-                          handleCodStatusChange(account.id, 'rejected')
-                        }
-                        className="w-full sm:w-auto px-4 py-2 rounded-xl text-sm font-semibold text-white bg-gradient-to-r from-rose-500 to-red-600 shadow-sm hover:shadow-md transition">
-                        Reject
-                      </button>
-                    </div>
-                  </div>
                   );
                 })}
               </section>
@@ -3909,14 +4672,11 @@ export function Admin() {
                 </div>
               )}
 
-              <section className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
+              <section className="grid gap-8 sm:grid-cols-2 xl:grid-cols-3">
                 {filtered.map((booking) => {
                   const statusConfig =
                     STATUS_OPTIONS.find((s) => s.key === booking.status) ??
                     STATUS_OPTIONS[0];
-                  const lastUpdate =
-                    booking.statusHistory[booking.statusHistory.length - 1]
-                      ?.at ?? booking.createdAt;
                   const rate = serviceRates[booking.serviceType] ?? {
                     baseHalf: 0,
                     baseOne: 0,
@@ -3929,45 +4689,79 @@ export function Admin() {
                   const extraCharge = extraKg * rate.additionalPerKg;
                   const outCityCharge = booking.outOfCity ? 200 : 0;
                   const totalAmount = baseRate + extraCharge + outCityCharge;
-                  const riderOptions = approvedActiveRiders;
+                  const riderOptions = approvedActiveRiders.filter((rider) => Boolean(rider.authUid));
+                  const pickupCity = (booking.senderCity || '').trim().toLowerCase();
+                  const cityRiders = riderOptions.filter(
+                    (rider) => (rider.city || '').trim().toLowerCase() === pickupCity
+                  );
+                  const otherRiders = riderOptions.filter(
+                    (rider) => (rider.city || '').trim().toLowerCase() !== pickupCity
+                  );
+                  const lastStatus = booking.statusHistory?.length
+                    ? booking.statusHistory[booking.statusHistory.length - 1]
+                    : null;
                   return (
                     <div
                       key={booking.trackingId}
-                      className="rounded-3xl bg-white border border-slate-200 p-6 shadow-sm transition hover:shadow-xl hover:-translate-y-1 space-y-5">
+                      className="rounded-3xl bg-white border border-slate-200 p-6 shadow-sm transition hover:shadow-xl hover:-translate-y-1 space-y-5"
+                    >
                       <div className="flex items-start justify-between gap-4">
-                        <div>
+                        <div className="flex-1">
                           <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
                             Tracking ID
                           </p>
                           <div className="flex flex-wrap items-center gap-2 mt-2">
-                            <p className="text-lg font-semibold text-slate-900 break-words">
+                            <p className="text-lg font-semibold text-slate-900 break-words font-mono">
                               {booking.trackingId}
                             </p>
                             <button
                               onClick={() => handleCopy(booking.trackingId)}
-                              className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 transition-colors">
+                              className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 transition-colors"
+                              title="Copy Tracking ID"
+                            >
                               <Clipboard className="w-4 h-4" />
-                              {copiedId === booking.trackingId
-                                ? 'Copied'
-                                : 'Copy'}
+                              Copy
                             </button>
                           </div>
                           <p className="text-sm text-slate-600 mt-2 break-words">
                             {booking.senderCity} → {booking.receiverCity}
                           </p>
-                          <div className="mt-2 text-xs text-slate-500">
-                            Created {formatDate(booking.createdAt)} •{' '}
-                            {formatTime(booking.createdAt)}
+                          <p className="text-xs text-emerald-700 mt-1 break-words font-semibold">
+                            Parcel Code: {booking.parcelCode || '-'}
+                          </p>
+                          <div className="mt-2 text-xs text-slate-500 flex items-center gap-1">
+                            <Clock className="w-3 h-3" />
+                            Created {formatDate(booking.createdAt)} • {formatTime(booking.createdAt)}
                           </div>
-                          <div className="text-xs text-slate-500">
-                            Updated {formatDate(lastUpdate)} •{' '}
-                            {formatTime(lastUpdate)}
+                          {lastStatus?.at && (
+                            <div className="text-xs text-slate-500 flex items-center gap-1">
+                              <Clock className="w-3 h-3" />
+                              Updated {formatDate(lastStatus.at)} • {formatTime(lastStatus.at)}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-col items-end gap-2">
+                          <span
+                            className={`px-3 py-1 rounded-full text-xs font-semibold tracking-wide ring-1 ${statusConfig.badge}`}
+                          >
+                            {statusConfig.label}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={() => handlePrintSlip(booking)}
+                              className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 transition-colors"
+                            >
+                              Print Slip
+                            </button>
+                            <button
+                              onClick={() => handleDownloadSlip(booking)}
+                              className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                            >
+                              Download
+                            </button>
                           </div>
                         </div>
-                        <span
-                          className={`px-3 py-1 rounded-full text-xs font-semibold tracking-wide ${statusConfig.badge}`}>
-                          {statusConfig.label}
-                        </span>
                       </div>
 
                       <div className="grid gap-3 md:grid-cols-2 text-sm">
@@ -3975,34 +4769,47 @@ export function Admin() {
                           <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
                             Sender
                           </p>
-                          <p className="text-sm font-semibold text-slate-900 mt-2">
+                          <p className="text-sm font-semibold text-slate-900 mt-2 capitalize">
                             {booking.senderName || '-'}
                           </p>
-                          {isCodBooking(booking) && (
-                            <p className="text-xs text-emerald-700 mt-1">
-                              Shipper (COD): {booking.merchantName || booking.merchantEmail || booking.merchantId || '-'}
+                          <div className="flex items-center gap-1 text-xs text-slate-500 mt-1">
+                            <Phone className="w-3 h-3" />
+                            {booking.senderPhone || '-'}
+                          </div>
+                          {booking.senderAddress && (
+                            <p className="text-xs text-slate-500 mt-1 capitalize">
+                              {booking.senderAddress}
                             </p>
                           )}
-                          <p className="text-xs text-slate-500">
-                            {booking.senderPhone || '-'}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {booking.senderAddress || '-'}
-                          </p>
+                          {isCodBooking(booking) && (
+                            <p className="text-xs text-emerald-700 mt-2 font-semibold">
+                              Shipper (COD)
+                            </p>
+                          )}
                         </div>
+
                         <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4">
                           <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
                             Receiver
                           </p>
-                          <p className="text-sm font-semibold text-slate-900 mt-2">
+                          <p className="text-sm font-semibold text-slate-900 mt-2 capitalize">
                             {booking.receiverName || '-'}
                           </p>
-                          <p className="text-xs text-slate-500">
+                          <div className="flex items-center gap-1 text-xs text-slate-500 mt-1">
+                            <Phone className="w-3 h-3" />
                             {booking.receiverPhone || '-'}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {booking.receiverAddress || '-'}
-                          </p>
+                          </div>
+                          {booking.receiverWhatsapp && (
+                            <div className="flex items-center gap-1 text-xs text-slate-500 mt-1">
+                              <Phone className="w-3 h-3" />
+                              WhatsApp: {booking.receiverWhatsapp}
+                            </div>
+                          )}
+                          {booking.receiverAddress && (
+                            <p className="text-xs text-slate-500 mt-1 capitalize">
+                              {booking.receiverAddress}
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -4012,33 +4819,34 @@ export function Admin() {
                             Service
                           </p>
                           <p className="text-sm font-semibold text-slate-900 mt-2">
-                            {booking.serviceTitle}
+                            {booking.serviceTitle || booking.serviceType}
                           </p>
                         </div>
                         <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
+                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400 flex items-center gap-1">
+                            <Weight className="w-3 h-3" />
                             Weight
                           </p>
                           <p className="text-sm font-semibold text-slate-900 mt-2">
-                            {booking.weightKg.toFixed(3)} kg
+                            {booking.weightKg?.toFixed(3)} kg
                           </p>
                         </div>
                         <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
+                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400 flex items-center gap-1">
+                            <IndianRupee className="w-3 h-3" />
                             COD
                           </p>
                           <p className="text-sm font-semibold text-slate-900 mt-2">
-                            {booking.codAmount
-                              ? `Rs. ${booking.codAmount}`
-                              : 'Rs. 0'}
+                            Rs. {booking.codAmount || '0'}
                           </p>
                         </div>
                         <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
+                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400 flex items-center gap-1">
+                            <IndianRupee className="w-3 h-3" />
                             Total
                           </p>
                           <p className="text-sm font-semibold text-slate-900 mt-2">
-                            Rs. {totalAmount}
+                            Rs. {formatAmount(totalAmount)}
                           </p>
                         </div>
                       </div>
@@ -4046,81 +4854,517 @@ export function Admin() {
                       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-sm">
                         <div className="text-slate-700">
                           Delivery Code{' '}
-                          <span className="font-semibold text-slate-900">
+                          <span className="font-semibold text-slate-900 font-mono">
                             {booking.deliveryCode}
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
                           <span
-                            className={`px-3 py-2 rounded-xl text-xs font-semibold ${statusConfig.badge}`}>
+                            className={`px-3 py-2 rounded-xl text-xs font-semibold ring-1 ${statusConfig.badge}`}
+                          >
                             {statusConfig.label}
                           </span>
-                          <span className="text-xs text-slate-400">
-                            Rider controlled
-                          </span>
+                          {booking.assignedRiderId && (
+                            <span className="text-xs text-slate-400">
+                              Rider controlled
+                            </span>
+                          )}
                         </div>
                       </div>
 
-                      <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3 text-sm">
-                        <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
+                      <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4 text-sm">
+                        <p className="text-xs uppercase tracking-[0.2em] text-slate-400 flex items-center gap-1">
+                          <UserPlus className="w-3 h-3" />
                           Assigned Rider
                         </p>
-                        <p className="text-sm font-semibold text-slate-900 mt-2">
-                          {booking.assignedRiderName || 'Not assigned'}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          {booking.assignedRiderCity || booking.receiverCity || '-'}
-                        </p>
-                        {riderOptions.length > 0 ? (
-                          <div className="mt-3">
-                            <select
-                              value={booking.assignedRiderId || ''}
-                              onChange={(e) => {
-                                const riderAuthUid = e.target.value;
-                                if (!riderAuthUid) return;
-                                handleAssignRider(booking, riderAuthUid);
-                              }}
-                              className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 text-sm">
-                              <option value="">Assign rider</option>
-                              {riderOptions.map((rider) => (
-                                <option
-                                  key={rider.authUid || rider.id}
-                                  value={rider.authUid || ''}>
-                                  {rider.fullName} • {rider.city}
-                                </option>
-                              ))}
-                            </select>
+                        {booking.assignedRiderName ? (
+                          <div className="mt-2">
+                            <p className="text-sm font-semibold text-slate-900 capitalize">
+                              {booking.assignedRiderName}
+                            </p>
+                            <p className="text-xs text-slate-500 capitalize">
+                              {booking.assignedRiderCity || booking.senderCity}
+                            </p>
                           </div>
                         ) : (
-                          <p className="text-xs text-slate-500 mt-2">
-                            No approved riders with active login yet.
+                          <p className="text-sm font-semibold text-slate-900 mt-2">
+                            Not assigned
                           </p>
                         )}
+                        <div className="mt-3">
+                          <select
+                            value={booking.assignedRiderId || ''}
+                            onChange={(e) => {
+                              const riderAuthUid = e.target.value;
+                              if (!riderAuthUid) return;
+                              handleAssignRider(booking, riderAuthUid);
+                            }}
+                            className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            <option value="">Assign rider</option>
+                            {[...cityRiders, ...otherRiders].map((rider) => (
+                              <option key={rider.authUid} value={rider.authUid}>
+                                {rider.fullName} • {rider.city || rider.area}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
                       </div>
-                      {booking.status === 'delivery_rejected' &&
-                        booking.rejectionReason && (
-                          <div className="rounded-2xl border border-rose-100 bg-rose-50 p-4 text-sm text-rose-700">
-                            <p className="text-xs uppercase tracking-[0.2em] text-rose-400">
-                              Rejection Reason
-                            </p>
-                            <p className="mt-2 font-semibold text-rose-800">
-                              {booking.rejectionReason}
-                            </p>
-                          </div>
-                        )}
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        onClick={() => handlePrintSlip(booking)}
-                        className="px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 text-slate-700 hover:bg-slate-50">
-                        Print Slip
-                      </button>
-                      <button
-                        onClick={() => handleDownloadSlip(booking)}
-                        className="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800">
-                        Download Slip
-                      </button>
+
+                      {booking.status === 'pending' && (
+                        <div className="flex flex-wrap gap-3 pt-2 border-t border-slate-200">
+                          <button
+                            onClick={() => handleBookingStatusChange(booking, 'confirmed')}
+                            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-all disabled:opacity-70 disabled:cursor-not-allowed shadow-lg shadow-emerald-600/30 hover:shadow-xl hover:shadow-emerald-700/40"
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                            Approve Booking
+                          </button>
+                          <button
+                            onClick={() => {
+                              const reason = window.prompt('Rejection reason (optional):');
+                              if (reason !== null) {
+                                handleBookingStatusChange(booking, 'delivery_rejected', reason);
+                              }
+                            }}
+                            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold bg-rose-600 text-white hover:bg-rose-700 transition-all disabled:opacity-70 disabled:cursor-not-allowed shadow-lg shadow-rose-600/30 hover:shadow-xl hover:shadow-rose-700/40"
+                          >
+                            <XCircle className="w-4 h-4" />
+                            Reject Booking
+                          </button>
+                        </div>
+                      )}
+
+                      {(booking.itemDetail ||
+                        booking.specialInstruction ||
+                        booking.referenceNo ||
+                        booking.orderId ||
+                        (booking.status === 'delivery_rejected' &&
+                          booking.rejectionReason)) && (
+                        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4 text-sm space-y-2">
+                          {booking.status === 'delivery_rejected' &&
+                            booking.rejectionReason && (
+                              <div>
+                                <p className="text-xs uppercase tracking-[0.2em] text-rose-500">
+                                  Rejection Reason
+                                </p>
+                                <p className="text-sm text-rose-700 mt-1">
+                                  {booking.rejectionReason}
+                                </p>
+                              </div>
+                            )}
+                          {booking.itemDetail && (
+                            <div>
+                              <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
+                                Item Detail
+                              </p>
+                              <p className="text-sm text-slate-700 mt-1">
+                                {booking.itemDetail}
+                              </p>
+                            </div>
+                          )}
+                          {booking.specialInstruction && (
+                            <div>
+                              <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
+                                Special Instructions
+                              </p>
+                              <p className="text-sm text-slate-700 mt-1">
+                                {booking.specialInstruction}
+                              </p>
+                            </div>
+                          )}
+                          {booking.referenceNo && (
+                            <div>
+                              <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
+                                Reference No
+                              </p>
+                              <p className="text-sm font-mono text-slate-900 mt-1">
+                                {booking.referenceNo}
+                              </p>
+                            </div>
+                          )}
+                          {booking.orderId && (
+                            <div>
+                              <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
+                                Order ID
+                              </p>
+                              <p className="text-sm font-mono text-slate-900 mt-1">
+                                {booking.orderId}
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </section>
+            </>
+          ) : isOwnerPortal && activePanel === 'security' ? (
+            <>
+              {/* Header Section */}
+              <div className="mb-8">
+                <div className="flex items-start gap-4 mb-6">
+                  <div className="h-14 w-14 rounded-2xl bg-gradient-to-br from-red-500 to-rose-600 flex items-center justify-center shadow-lg shadow-rose-500/30">
+                    <Lock className="h-7 w-7 text-white" />
+                  </div>
+                  <div className="flex-1">
+                    <p className="text-xs font-bold uppercase tracking-[0.3em] text-rose-600">
+                      Security Center
+                    </p>
+                    <h2 className="text-3xl lg:text-4xl font-black text-slate-900 mt-2">
+                      Portal Credentials Manager
+                    </h2>
+                    <p className="text-sm text-slate-600 mt-2 max-w-2xl">
+                      Manage all city Manager & Accountant login credentials. View, update emails, reset passwords, and instantly access any panel.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Info Banner */}
+                <div className="rounded-2xl border border-blue-200 bg-gradient-to-r from-blue-50 to-indigo-50 p-4 mb-6">
+                  <div className="flex items-start gap-3">
+                    <div className="h-8 w-8 rounded-lg bg-blue-500/10 flex items-center justify-center flex-shrink-0">
+                      <AlertTriangle className="h-4 w-4 text-blue-600" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-blue-900">Important Security Notes</p>
+                      <ul className="text-xs text-blue-800 mt-1 space-y-1">
+                        <li>• Accountant credentials are shown here for city-wise access and can be updated if needed</li>
+                        <li>• Use "Copy New" to copy the current password or "Generate" to create a new one</li>
+                        <li>• Use "Copy Last" to retrieve the most recently saved password</li>
+                        <li>• Click "Open Panel" to directly navigate to the login page</li>
+                      </ul>
                     </div>
                   </div>
+                </div>
+
+                {/* Role Switcher & Search */}
+                <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+                  <div className="flex items-center gap-2 p-1.5 rounded-2xl bg-slate-100">
+                    <button
+                      onClick={() => setSecurityRole('manager')}
+                      className={`px-6 py-3 rounded-xl text-sm font-black uppercase tracking-wider transition-all duration-300 active:scale-95 ${
+                        securityRole === 'manager'
+                          ? 'bg-gradient-to-r from-orange-500 to-amber-500 text-white shadow-lg shadow-orange-500/30'
+                          : 'bg-transparent text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <UserCircle2 className="h-4 w-4" />
+                        Manager Panel
+                      </div>
+                    </button>
+                    <button
+                      onClick={() => setSecurityRole('accountant')}
+                      className={`px-6 py-3 rounded-xl text-sm font-black uppercase tracking-wider transition-all duration-300 active:scale-95 ${
+                        securityRole === 'accountant'
+                          ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-lg shadow-emerald-500/30'
+                          : 'bg-transparent text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Users className="h-4 w-4" />
+                        Accountant Panel
+                      </div>
+                    </button>
+                  </div>
+
+                  <div className="flex-1 w-full sm:w-auto sm:ml-auto">
+                    <div className="relative">
+                      <Search className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                      <input
+                        type="text"
+                        value={securityQuery}
+                        onChange={(e) => setSecurityQuery(e.target.value)}
+                        placeholder="Search by city or email..."
+                        className="w-full sm:w-72 rounded-xl border border-slate-200 bg-white pl-11 pr-4 py-3 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Stats Summary */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+                <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-white to-slate-50 p-4">
+                  <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Total Cities</p>
+                  <p className="text-3xl font-black text-slate-900 mt-2">{SERVICE_CITIES.length}</p>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-white to-slate-50 p-4">
+                  <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Active Role</p>
+                  <p className="text-2xl font-black text-slate-900 mt-2 capitalize">{securityRole}</p>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-white to-slate-50 p-4">
+                  <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Configured</p>
+                  <p className="text-3xl font-black text-emerald-600 mt-2">
+                    {SERVICE_CITIES.filter((city) => {
+                      const citySlug = normalizePortalCity(city);
+                      const key = `${securityRole}_${citySlug}`;
+                      return portalCredentialMap.has(key);
+                    }).length}
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-white to-slate-50 p-4">
+                  <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Pending Setup</p>
+                  <p className="text-3xl font-black text-amber-600 mt-2">
+                    {SERVICE_CITIES.filter((city) => {
+                      const citySlug = normalizePortalCity(city);
+                      const key = `${securityRole}_${citySlug}`;
+                      return !portalCredentialMap.has(key);
+                    }).length}
+                  </p>
+                </div>
+              </div>
+
+              {/* Credentials Grid */}
+              <section className="grid gap-6 sm:grid-cols-2 xl:grid-cols-3">
+                {SERVICE_CITIES.filter((city) => {
+                  const citySlug = normalizePortalCity(city);
+                  const key = `${securityRole}_${citySlug}`;
+                  const stored = portalCredentialMap.get(key);
+                  const email = stored?.email || '';
+                  const q = securityQuery.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    citySlug.includes(q) ||
+                    normalizePortalEmail(email).includes(q)
+                  );
+                }).map((city) => {
+                  const citySlug = normalizePortalCity(city);
+                  const key = `${securityRole}_${citySlug}`;
+                  const stored = portalCredentialMap.get(key);
+                  const draft = securityDrafts[key];
+                  const emailValue =
+                    draft?.email ||
+                    stored?.email ||
+                    buildSuggestedPortalEmail(securityRole, citySlug);
+                  const passwordValue =
+                    draft?.password ||
+                    stored?.password ||
+                    (securityRole === 'accountant'
+                      ? getDefaultAccountantPassword(citySlug)
+                      : '');
+                  const showPassword = draft?.showPassword || false;
+                  const saving = draft?.saving || false;
+                  const lastPassword = draft?.lastSetPassword;
+                  const lastError = draft?.lastError;
+                  const isConfigured = !!stored?.email;
+                  const isOfficialAccountant = isOfficialAccountantPortalEmail(emailValue);
+                  
+                  return (
+                    <article
+                      key={key}
+                      className={`rounded-3xl border-2 bg-white shadow-sm transition-all duration-300 hover:shadow-2xl hover:-translate-y-2 overflow-hidden ${
+                        isConfigured
+                          ? 'border-emerald-200 bg-gradient-to-br from-white to-emerald-50/30'
+                          : 'border-slate-200 bg-gradient-to-br from-white to-slate-50/30'
+                      }`}
+                    >
+                      {/* Card Header */}
+                      <div className={`px-6 py-4 border-b-2 ${
+                        isConfigured ? 'border-emerald-200 bg-gradient-to-r from-emerald-50 to-teal-50' : 'border-slate-200 bg-gradient-to-r from-slate-50 to-gray-50'
+                      }`}>
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex items-start gap-3 flex-1 min-w-0">
+                            <div className={`h-12 w-12 rounded-xl flex items-center justify-center flex-shrink-0 ${
+                              isConfigured
+                                ? 'bg-gradient-to-br from-emerald-500 to-teal-600 shadow-lg shadow-emerald-500/30'
+                                : 'bg-gradient-to-br from-slate-400 to-slate-500 shadow-lg shadow-slate-400/30'
+                            }`}>
+                              <MapPin className="h-6 w-6 text-white" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <h3 className="text-xl font-black text-slate-900 tracking-tight capitalize">
+                                {citySlug}
+                              </h3>
+                              <div className="flex items-center gap-2 mt-1">
+                                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold uppercase tracking-wider ${
+                                  isConfigured
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : 'bg-amber-100 text-amber-700'
+                                }`}>
+                                  <div className={`h-2 w-2 rounded-full ${
+                                    isConfigured ? 'bg-emerald-500' : 'bg-amber-500'
+                                  }`} />
+                                  {isConfigured ? 'Active' : 'Not Configured'}
+                                </span>
+                                <span className={`px-2.5 py-1 rounded-lg text-xs font-bold uppercase tracking-wider ${
+                                  securityRole === 'manager'
+                                    ? 'bg-orange-100 text-orange-700'
+                                    : 'bg-blue-100 text-blue-700'
+                                }`}>
+                                  {securityRole}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => openPortalLogin(securityRole, emailValue, lastPassword)}
+                            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all active:scale-95 shadow-lg ${
+                              securityRole === 'manager'
+                                ? 'bg-gradient-to-r from-orange-500 to-amber-500 text-white shadow-orange-500/30 hover:shadow-xl'
+                                : 'bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-emerald-500/30 hover:shadow-xl'
+                            }`}
+                            title="Open portal login"
+                          >
+                            <Lock className="h-4 w-4" />
+                            Open Panel
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Card Body */}
+                      <div className="px-6 py-5 space-y-5">
+                        {/* Email Field */}
+                        <div>
+                          <label className="text-xs font-bold uppercase tracking-[0.2em] text-slate-500 flex items-center gap-2">
+                            <Mail className="h-3.5 w-3.5" />
+                            Login Email
+                          </label>
+                          <div className="mt-2 flex items-center gap-2">
+                            <div className="relative flex-1">
+                              <input
+                                value={emailValue}
+                                onChange={(e) =>
+                                  updateSecurityDraft(key, {
+                                    email: e.target.value,
+                                    lastError: ''
+                                  })
+                                }
+                                placeholder={buildSuggestedPortalEmail(securityRole, citySlug)}
+                                className="w-full rounded-xl border-2 border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all"
+                              />
+                            </div>
+                            <button
+                              onClick={() => handleCopy(normalizePortalEmail(emailValue))}
+                              className="px-4 py-3 rounded-xl bg-slate-100 text-slate-700 text-xs font-black uppercase tracking-wider hover:bg-slate-200 transition-all active:scale-95 border-2 border-slate-200"
+                              title="Copy email"
+                            >
+                              Copy
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Password Field */}
+                        <div>
+                          <label className="text-xs font-bold uppercase tracking-[0.2em] text-slate-500 flex items-center gap-2">
+                            <Lock className="h-3.5 w-3.5" />
+                            Password
+                          </label>
+                          <div className="mt-2 space-y-3">
+                            <div className="flex items-center gap-2">
+                              <div className="relative flex-1">
+                                <input
+                                  type={showPassword ? 'text' : 'password'}
+                                  value={passwordValue}
+                                  onChange={(e) =>
+                                    updateSecurityDraft(key, {
+                                      password: e.target.value,
+                                      lastError: ''
+                                    })
+                                  }
+                                  placeholder="Enter new password (optional)"
+                                  className="w-full rounded-xl border-2 border-slate-200 bg-white px-4 py-3 pr-24 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 transition-all"
+                                />
+                                <button
+                                  onClick={() =>
+                                    updateSecurityDraft(key, (prev) => ({
+                                      showPassword: !prev.showPassword
+                                    }))
+                                  }
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600 text-[10px] font-black uppercase tracking-wider hover:bg-slate-200 transition-all active:scale-95"
+                                >
+                                  {showPassword ? 'Hide' : 'Show'}
+                                </button>
+                              </div>
+                            </div>
+                            
+                            {/* Password Actions */}
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                onClick={() =>
+                                  updateSecurityDraft(key, { password: generatePassword() })
+                                }
+                                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-blue-500 to-indigo-500 text-white text-xs font-black uppercase tracking-wider hover:shadow-lg transition-all active:scale-95 shadow-md shadow-blue-500/20"
+                              >
+                                🔐 Generate
+                              </button>
+                              <button
+                                onClick={() => passwordValue && handleCopy(passwordValue)}
+                                className="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-black uppercase tracking-wider hover:bg-slate-200 transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed border-2 border-slate-200"
+                                disabled={!passwordValue}
+                              >
+                                📋 Copy New
+                              </button>
+                              <button
+                                onClick={() => lastPassword && handleCopy(lastPassword)}
+                                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 text-white text-xs font-black uppercase tracking-wider hover:shadow-lg transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed shadow-md shadow-emerald-500/20"
+                                disabled={!lastPassword}
+                                title="Copy last set password (shown once in this session)"
+                              >
+                                ⚡ Copy Last
+                              </button>
+                            </div>
+                            {isOfficialAccountant && !draft?.password && !stored?.password && (
+                              <p className="text-xs text-slate-500">
+                                Default accountant password loaded from the official list.
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Error Message */}
+                        {lastError && (
+                          <div className="rounded-xl border-2 border-rose-200 bg-gradient-to-r from-rose-50 to-red-50 px-4 py-3">
+                            <div className="flex items-start gap-2">
+                              <AlertTriangle className="h-4 w-4 text-rose-600 flex-shrink-0 mt-0.5" />
+                              <p className="text-sm font-medium text-rose-700">
+                                {lastError}
+                              </p>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Save Button & Metadata */}
+                        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pt-4 border-t-2 border-slate-200">
+                          <div className="text-xs text-slate-500 space-y-1">
+                            {stored?.updatedAt ? (
+                              <div className="flex items-center gap-1.5">
+                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                                <span>Updated: {formatDate(stored.updatedAt)} • {formatTime(stored.updatedAt)}</span>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1.5">
+                                <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+                                <span>Not configured yet</span>
+                              </div>
+                            )}
+                            {stored?.updatedBy ? (
+                              <div className="truncate">By: {stored.updatedBy}</div>
+                            ) : null}
+                          </div>
+
+                          <button
+                            onClick={() => savePortalAccount(securityRole, citySlug)}
+                            disabled={saving}
+                            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 text-white font-black uppercase tracking-wider hover:shadow-xl hover:shadow-emerald-500/40 transition-all disabled:opacity-60 disabled:cursor-not-allowed shadow-lg shadow-emerald-500/30 active:scale-95"
+                          >
+                            {saving ? (
+                              <>
+                                <div className="h-4 w-4 rounded-full border-2 border-white border-t-transparent animate-spin" />
+                                Saving...
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 className="h-5 w-5" />
+                                Save & Deploy
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </article>
                   );
                 })}
               </section>
@@ -4136,8 +5380,23 @@ export function Admin() {
                     Review rider signups, approve accounts, and monitor workloads.
                   </p>
                 </div>
-                <div className="text-sm text-slate-500">
-                  Total riders: {riderCounts.all}
+                <div className="flex flex-wrap items-center gap-4">
+                  <div className="text-sm text-slate-500">
+                    Total riders: {riderCounts.all}
+                  </div>
+                  {isOwnerPortal && (
+                    <button
+                      onClick={() => {
+                        if (window.confirm('Are you sure you want to clear all rider applications?')) {
+                          handleRiderClear();
+                        }
+                      }}
+                      className="inline-flex items-center gap-2 rounded-xl bg-rose-50 px-4 py-2 text-xs font-bold text-rose-600 hover:bg-rose-100 transition-colors"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      Clear Riders
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -4281,210 +5540,89 @@ export function Admin() {
                 </div>
               )}
 
-              <section className="grid gap-6 md:grid-cols-2">
+              <section className="grid gap-8 lg:grid-cols-2">
                 {filteredRiders.map((rider) => {
                   const stats =
                     (rider.authUid && riderStats[rider.authUid]) || {
                       total: 0,
                       byStatus: buildEmptyStatusCounts()
                     };
-                  const riderBookings = rider.authUid
-                    ? riderBookingMap.get(rider.authUid) || []
-                    : [];
-                  const cityCounts = riderBookings.reduce(
-                    (acc, booking) => {
-                      const city =
-                        booking.receiverCity || booking.senderCity || 'Unknown';
-                      acc[city] = (acc[city] || 0) + 1;
-                      return acc;
-                    },
-                    {} as Record<string, number>
-                  );
                   return (
                     <div
                       key={rider.id}
-                      className="rounded-3xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3">
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Rider
+                      className="group relative overflow-hidden rounded-[2.5rem] bg-white border border-slate-200/60 p-8 space-y-7 transition-all duration-500 hover:shadow-2xl hover:-translate-y-2">
+                      <div className="absolute top-0 right-0 -mr-16 -mt-16 h-48 w-48 rounded-full bg-slate-50 transition-transform duration-700 group-hover:scale-150 opacity-0 group-hover:opacity-100" />
+                      
+                      <div className="relative flex items-start justify-between gap-6">
+                        <div className="space-y-3">
+                          <p className="text-[10px] font-black uppercase tracking-[0.4em] text-blue-500">
+                            Rider Profile
                           </p>
-                          <h3 className="text-base sm:text-lg font-semibold text-slate-900 mt-1">
+                          <h3 className="text-2xl font-black text-slate-900 tracking-tighter leading-none">
                             {rider.fullName}
                           </h3>
-                          <p className="text-xs text-slate-500 mt-1">
-                            City: {rider.city} • Area: {rider.area}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            CNIC: {rider.cnic}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Phone: {rider.mobile}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-2 mt-4">
+                            <span className={`px-4 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest ${riderStatusBadge[rider.status]}`}>
+                              {rider.status}
+                            </span>
+                            <span className={`px-4 py-1.5 rounded-full text-[9px] font-black uppercase tracking-widest border ${rider.authUid ? 'border-emerald-200 bg-emerald-50 text-emerald-600' : 'border-slate-200 bg-slate-50 text-slate-400'}`}>
+                              {rider.authUid ? 'Active' : 'Pending Access'}
+                            </span>
+                          </div>
                         </div>
-                        <div className="flex flex-col items-end gap-1.5">
-                          <span
-                            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${riderStatusBadge[rider.status]}`}>
-                            {rider.status}
-                          </span>
-                          <span className="text-[11px] text-slate-500">
-                            {rider.authUid ? 'Login active' : 'Login pending'}
-                          </span>
+                        <div className="h-16 w-16 rounded-[1.25rem] bg-slate-100 flex items-center justify-center text-slate-400 group-hover:bg-blue-600 group-hover:text-white transition-all duration-500 shadow-inner group-hover:rotate-6 group-hover:shadow-blue-500/20">
+                          <UserCircle2 className="h-8 w-8" />
                         </div>
                       </div>
 
-                      <div className="grid gap-2 sm:grid-cols-2 text-sm">
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-2.5">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Assigned
+                      <div className="relative grid grid-cols-2 gap-4">
+                        <div className="p-5 rounded-[1.5rem] bg-slate-50 border border-slate-100 group-hover:bg-white transition-colors duration-300">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-slate-400 mb-3 flex items-center gap-1.5">
+                            <MapPin className="h-3 w-3" /> Location
                           </p>
-                          <p className="text-sm font-semibold text-slate-900 mt-1.5">
-                            {stats.total}
-                          </p>
+                          <p className="text-sm font-black text-slate-800">{rider.city}</p>
+                          <p className="text-[11px] font-bold text-slate-500 mt-1">{rider.area}</p>
                         </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-2.5">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Parcel Status
+                        <div className="p-5 rounded-[1.5rem] bg-slate-50 border border-slate-100 group-hover:bg-white transition-colors duration-300">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-slate-400 mb-3 flex items-center gap-1.5">
+                            <Phone className="h-3 w-3" /> Contact
                           </p>
-                          <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                            {STATUS_OPTIONS.map((status) => (
-                              <div
-                                key={status.key}
-                                className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
-                                <span
-                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${status.badge}`}>
-                                  {status.label}
-                                </span>
-                                <span className="text-xs font-semibold text-slate-900">
-                                  {stats.byStatus[status.key] || 0}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
+                          <p className="text-sm font-black text-slate-800">{rider.mobile}</p>
+                          <p className="text-[11px] font-bold text-slate-500 mt-1 truncate">{rider.cnic}</p>
                         </div>
                       </div>
 
-                      <div className="grid gap-2 sm:grid-cols-2 text-sm">
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-2.5">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Vehicle
+                      <div className="relative grid grid-cols-2 gap-4">
+                        <div className="p-5 rounded-[1.5rem] bg-blue-50/50 border border-blue-100 group-hover:bg-white transition-colors duration-300">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-blue-600 mb-3 flex items-center gap-1.5">
+                            <Truck className="h-3 w-3" /> Vehicle
                           </p>
-                          <p className="text-sm font-semibold text-slate-900 mt-1.5">
-                            {rider.vehicleType} • {rider.vehicleModel}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {rider.vehicleNumber} • {rider.vehicleColor}
-                          </p>
+                          <p className="text-sm font-black text-slate-800">{rider.vehicleType}</p>
+                          <p className="text-[11px] font-bold text-slate-500 mt-1">{rider.vehicleNumber}</p>
                         </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-2.5">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Emergency
+                        <div className="p-5 rounded-[1.5rem] bg-amber-50/50 border border-amber-100 group-hover:bg-white transition-colors duration-300">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-amber-600 mb-3 flex items-center gap-1.5">
+                            <History className="h-3 w-3" /> Assigned
                           </p>
-                          <p className="text-sm font-semibold text-slate-900 mt-1.5">
-                            {rider.emergencyName}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {rider.emergencyRelation} • {rider.emergencyPhone}
-                          </p>
+                          <p className="text-2xl font-black text-slate-900 leading-none">{stats.total}</p>
+                          <p className="text-[10px] font-bold text-slate-500 mt-2">Total Parcels</p>
                         </div>
                       </div>
 
-                      <div className="rounded-2xl border border-slate-200 bg-white p-3 text-sm space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Assigned Parcels
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Total {riderBookings.length}
-                          </p>
+                      {isOwnerPortal && (
+                        <div className="relative flex flex-wrap items-center gap-3 pt-2">
+                          <button
+                            onClick={() => handleRiderStatusChange(rider.id, 'approved')}
+                            className="flex-1 px-6 py-4 rounded-2xl bg-emerald-600 text-white text-[11px] font-black uppercase tracking-widest shadow-lg shadow-emerald-600/20 hover:bg-emerald-500 hover:shadow-emerald-500/40 transition-all active:scale-95">
+                            Approve
+                          </button>
+                          <button
+                            onClick={() => handleRiderStatusChange(rider.id, 'rejected')}
+                            className="flex-1 px-6 py-4 rounded-2xl bg-rose-600 text-white text-[11px] font-black uppercase tracking-widest shadow-lg shadow-rose-600/20 hover:bg-rose-500 hover:shadow-rose-500/40 transition-all active:scale-95">
+                            Reject
+                          </button>
                         </div>
-                        {Object.keys(cityCounts).length > 0 && (
-                          <div className="flex flex-wrap gap-2">
-                            {Object.entries(cityCounts).map(([city, count]) => (
-                              <span
-                                key={city}
-                                className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 ring-1 ring-slate-200/70">
-                                {city} • {count}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {riderBookings.length === 0 ? (
-                          <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-4 text-center text-xs text-slate-500">
-                            No parcels assigned yet.
-                          </div>
-                        ) : (
-                          <div className="grid gap-2 max-h-72 overflow-y-auto pr-1">
-                            {riderBookings.map((booking) => {
-                              const statusConfig =
-                                STATUS_OPTIONS.find(
-                                  (item) => item.key === booking.status
-                                ) ?? STATUS_OPTIONS[0];
-                              return (
-                                <div
-                                  key={booking.trackingId}
-                                  className="rounded-2xl border border-slate-200 bg-slate-50/80 p-2.5">
-                                  <div className="flex flex-wrap items-start justify-between gap-2">
-                                    <div>
-                                      <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                                        Tracking ID
-                                      </p>
-                                      <p className="text-sm font-semibold text-slate-900 mt-1">
-                                        {booking.trackingId}
-                                      </p>
-                                      <p className="text-xs text-slate-500 mt-1">
-                                        {booking.senderCity} → {booking.receiverCity}
-                                      </p>
-                                      <p className="text-xs text-slate-500">
-                                        {booking.receiverAddress || '-'}
-                                      </p>
-                                      <p className="text-xs text-slate-500">
-                                        {formatDate(booking.createdAt)}{' '}
-                                        {formatTime(booking.createdAt)}
-                                      </p>
-                                    </div>
-                                    <span
-                                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${statusConfig.badge}`}>
-                                      {statusConfig.label}
-                                    </span>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          onClick={() =>
-                            handleRiderStatusChange(rider.id, 'approved')
-                          }
-                          className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-emerald-500 to-emerald-600 shadow-sm hover:shadow-md transition">
-                          Approve
-                        </button>
-                        <button
-                          onClick={() =>
-                            handleRiderStatusChange(rider.id, 'pending')
-                          }
-                          className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-amber-400 to-orange-500 shadow-sm hover:shadow-md transition">
-                          Hold
-                        </button>
-                        <button
-                          onClick={() =>
-                            handleRiderStatusChange(rider.id, 'suspended')
-                          }
-                          className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-slate-500 to-slate-700 shadow-sm hover:shadow-md transition">
-                          Suspend
-                        </button>
-                        <button
-                          onClick={() =>
-                            handleRiderStatusChange(rider.id, 'rejected')
-                          }
-                          className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-rose-500 to-red-600 shadow-sm hover:shadow-md transition">
-                          Reject
-                        </button>
-                      </div>
+                      )}
                     </div>
                   );
                 })}
@@ -4514,122 +5652,66 @@ export function Admin() {
                   No delivered parcels yet.
                 </div>
               ) : (
-                <section className="grid gap-6 md:grid-cols-2">
-                  {deliveryReceipts.map((booking) => {
-                    const statusConfig =
-                      STATUS_OPTIONS.find((s) => s.key === booking.status) ??
-                      STATUS_OPTIONS[0];
-                    const deliveredAt =
-                      booking.statusHistory[booking.statusHistory.length - 1]
-                        ?.at ?? booking.createdAt;
-                    return (
-                      <div
-                        key={booking.trackingId}
-                        className="rounded-3xl bg-white border border-slate-200 p-6 shadow-sm space-y-4">
-                        <div className="flex items-start justify-between gap-4">
-                          <div>
-                            <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                              Tracking ID
-                            </p>
-                            <p className="text-lg font-semibold text-slate-900 mt-2">
-                              {booking.trackingId}
-                            </p>
-                            <p className="text-xs text-slate-500 mt-1">
-                              {booking.senderCity} → {booking.receiverCity}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              Delivered {formatDate(deliveredAt)} {formatTime(deliveredAt)}
-                            </p>
-                          </div>
-                          <span
-                            className={`px-3 py-1 rounded-full text-xs font-semibold ${statusConfig.badge}`}>
-                            {statusConfig.label}
-                          </span>
+                <section className="grid gap-8 sm:grid-cols-2 xl:grid-cols-3">
+                  {deliveryReceipts.map((booking) => (
+                    <div
+                      key={booking.trackingId}
+                      className="group relative overflow-hidden rounded-[2.5rem] bg-white border border-slate-200/60 p-8 space-y-6 transition-all duration-500 hover:shadow-2xl hover:-translate-y-2"
+                    >
+                      <div className="absolute top-0 right-0 -mr-16 -mt-16 h-48 w-48 rounded-full bg-slate-50 transition-transform duration-700 group-hover:scale-150 opacity-0 group-hover:opacity-100" />
+                      
+                      <div className="relative flex items-start justify-between gap-4">
+                        <div className="space-y-2">
+                          <p className="text-[10px] font-black uppercase tracking-[0.4em] text-emerald-600">
+                            Delivered Parcel
+                          </p>
+                          <h3 className="text-xl font-black text-slate-900 tracking-tighter">
+                            {booking.trackingId}
+                          </h3>
+                          <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">
+                            Parcel Code: {booking.parcelCode || '-'}
+                          </p>
                         </div>
-
-                        <div className="grid gap-3 sm:grid-cols-2 text-sm">
-                          <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                            <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                              Sender
-                            </p>
-                            <p className="text-sm font-semibold text-slate-900 mt-2">
-                              {booking.senderName || '-'}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              {booking.senderPhone || '-'}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              {booking.senderAddress || '-'}
-                            </p>
-                          </div>
-                          <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                            <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                              Receiver
-                            </p>
-                            <p className="text-sm font-semibold text-slate-900 mt-2">
-                              {booking.receiverName || '-'}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              {booking.receiverPhone || '-'}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              {booking.receiverAddress || '-'}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="grid gap-3 sm:grid-cols-3 text-sm">
-                          <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                            <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                              Parcel
-                            </p>
-                            <p className="text-sm font-semibold text-slate-900 mt-2">
-                              {booking.itemDetail || 'Parcel'}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              Weight: {booking.weightKg.toFixed(3)} kg
-                            </p>
-                          </div>
-                          <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                            <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                              COD
-                            </p>
-                            <p className="text-sm font-semibold text-slate-900 mt-2">
-                              {booking.codAmount ? `Rs. ${booking.codAmount}` : 'Rs. 0'}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              Delivery Code: {booking.deliveryCode}
-                            </p>
-                          </div>
-                          <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                            <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                              Rider
-                            </p>
-                            <p className="text-sm font-semibold text-slate-900 mt-2">
-                              {booking.assignedRiderName || 'Assigned Rider'}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              {booking.assignedRiderCity || '-'}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              ID: {booking.assignedRiderId || '-'}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
-                          <div className="text-slate-600">
-                            Receipt ready for download.
-                          </div>
-                          <button
-                            onClick={() => handleDownloadSlip(booking)}
-                            className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800">
-                            Download Receipt
-                          </button>
+                        <div className="h-12 w-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center shadow-sm">
+                          <BadgeCheck className="h-6 w-6" />
                         </div>
                       </div>
-                    );
-                  })}
+
+                      <div className="relative p-5 rounded-[1.5rem] bg-slate-50 border border-slate-100 group-hover:bg-white transition-colors duration-300">
+                        <div className="flex items-center gap-3">
+                          <div className="h-10 w-10 rounded-xl bg-white flex items-center justify-center shadow-sm text-slate-400">
+                            <UserCircle2 className="h-5 w-5" />
+                          </div>
+                          <div>
+                            <p className="text-[9px] font-black uppercase tracking-widest text-slate-400">Rider</p>
+                            <p className="text-sm font-black text-slate-800">{booking.assignedRiderName || 'Unknown'}</p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="relative grid grid-cols-2 gap-4">
+                        <div className="p-4 rounded-2xl bg-slate-50/50 border border-slate-100">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-slate-400">Recipient</p>
+                          <p className="text-xs font-bold text-slate-700 mt-1 truncate">{booking.receiverName}</p>
+                        </div>
+                        <div className="p-4 rounded-2xl bg-slate-50/50 border border-slate-100">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-slate-400">Amount</p>
+                          <p className="text-xs font-bold text-emerald-600 mt-1">Rs. {booking.codAmount || 0}</p>
+                        </div>
+                      </div>
+
+                      <div className="relative flex flex-col gap-3">
+                        <button
+                          onClick={() => handleDownloadSlip(booking)}
+                          className="w-full px-6 py-4 rounded-2xl bg-slate-900 text-white text-[11px] font-black uppercase tracking-widest shadow-lg shadow-slate-900/20 hover:bg-slate-800 transition-all active:scale-95">
+                          Download Receipt
+                        </button>
+                        <p className="text-[10px] text-center font-bold text-slate-400 uppercase tracking-widest">
+                          Delivered on {formatDate(booking.statusHistory.find(h => h.status === 'delivered')?.at || booking.createdAt)}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
                 </section>
               )}
             </>
@@ -5137,6 +6219,284 @@ export function Admin() {
                 </section>
               )}
             </>
+          ) : activePanel === 'franchise' ? (
+            <>
+              <div className="flex flex-col xl:flex-row xl:items-end xl:justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-3 mb-2">
+                    <div className="h-12 w-12 rounded-2xl bg-gradient-to-br from-orange-500 via-orange-500 to-rose-500 flex items-center justify-center shadow-lg shadow-orange-500/20">
+                      <Building2 className="h-6 w-6 text-white" />
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-black uppercase tracking-[0.45em] text-orange-500">
+                        Franchise Management
+                      </p>
+                      <h2 className="text-2xl lg:text-4xl font-black text-slate-900 tracking-tight">
+                        Franchise Applications
+                      </h2>
+                    </div>
+                  </div>
+                  <p className="text-sm lg:text-base text-slate-600 max-w-2xl">
+                    Manage and monitor all franchise applications in one clean, organized space.
+                  </p>
+                </div>
+                <a
+                  href="/franchise"
+                  className="inline-flex items-center justify-center px-4 py-2.5 rounded-full bg-slate-900 text-white text-sm font-semibold shadow-lg shadow-slate-900/10 hover:bg-slate-800 transition-colors whitespace-nowrap">
+                  Open Franchise Page
+                </a>
+              </div>
+
+              {/* Filters */}
+              <div className="flex flex-col xl:flex-row gap-3 rounded-3xl border border-slate-200 bg-white/80 p-3 shadow-sm">
+                <div className="flex-1">
+                  <input
+                    type="text"
+                    value={franchiseQuery}
+                    onChange={(e) => setFranchiseQuery(e.target.value)}
+                    placeholder="Search by name, city, email, mobile..."
+                    className="w-full px-4 py-3 rounded-2xl border border-slate-200 bg-slate-50/80 focus:border-orange-400 focus:outline-none focus:ring-4 focus:ring-orange-500/10 transition-all"
+                  />
+                </div>
+                <select
+                  value={franchiseStatusFilter}
+                  onChange={(e) => setFranchiseStatusFilter(e.target.value)}
+                  className="px-4 py-3 rounded-2xl border border-slate-200 bg-slate-50/80 focus:border-orange-400 focus:outline-none focus:ring-4 focus:ring-orange-500/10 transition-all"
+                >
+                  <option value="all">All Status</option>
+                  <option value="pending">Pending</option>
+                  <option value="approved">Approved</option>
+                  <option value="rejected">Rejected</option>
+                  <option value="contacted">Contacted</option>
+                </select>
+                <select
+                  value={franchiseCityFilter}
+                  onChange={(e) => setFranchiseCityFilter(e.target.value)}
+                  className="px-4 py-3 rounded-2xl border border-slate-200 bg-slate-50/80 focus:border-orange-400 focus:outline-none focus:ring-4 focus:ring-orange-500/10 transition-all"
+                >
+                  <option value="all">All Cities</option>
+                  <option value="Lahore">Lahore</option>
+                  <option value="Karachi">Karachi</option>
+                  <option value="Islamabad">Islamabad</option>
+                  <option value="Rawalpindi">Rawalpindi</option>
+                  <option value="Faisalabad">Faisalabad</option>
+                  <option value="Multan">Multan</option>
+                  <option value="Peshawar">Peshawar</option>
+                  <option value="Quetta">Quetta</option>
+                </select>
+              </div>
+
+              {/* Error Message */}
+              {franchiseLoadError && (
+                <div className="bg-rose-50 border-2 border-rose-200 rounded-xl p-4">
+                  <p className="text-sm text-rose-800 font-medium">{franchiseLoadError}</p>
+                </div>
+              )}
+
+              {/* Applications List */}
+              <div className="space-y-4">
+                {franchiseApplications
+                  .filter((app) => {
+                    if (franchiseStatusFilter !== 'all' && app.status !== franchiseStatusFilter) return false;
+                    if (franchiseCityFilter !== 'all' && app.franchiseCity !== franchiseCityFilter) return false;
+                    if (franchiseQuery) {
+                      const q = franchiseQuery.toLowerCase();
+                      return (
+                        app.fullName.toLowerCase().includes(q) ||
+                        app.emailAddress.toLowerCase().includes(q) ||
+                        app.mobileNumber.includes(q) ||
+                        app.franchiseCity.toLowerCase().includes(q)
+                      );
+                    }
+                    return true;
+                  })
+                  .map((app) => (
+                    <div key={app.id} className="group bg-white border border-slate-200 rounded-[1.75rem] p-6 shadow-sm hover:shadow-2xl hover:-translate-y-0.5 transition-all duration-300">
+                      {/* Header */}
+                      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 mb-5">
+                        <div className="flex items-start gap-4">
+                          <div className="h-12 w-12 rounded-2xl bg-gradient-to-br from-orange-500 via-orange-500 to-rose-500 flex items-center justify-center text-white font-bold text-lg shadow-lg shadow-orange-500/15">
+                            {app.fullName.charAt(0).toUpperCase()}
+                          </div>
+                          <div>
+                            <h3 className="text-lg font-black text-slate-900 tracking-tight">{app.fullName}</h3>
+                            <p className="text-sm text-slate-600">Father: {app.fatherName}</p>
+                            <p className="text-xs text-slate-500 mt-0.5">CNIC: {app.cnicNumber}</p>
+                          </div>
+                        </div>
+                        <span className={`inline-flex items-center px-4 py-2 rounded-full text-[11px] font-black uppercase tracking-[0.25em] ${
+                          app.status === 'pending' ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-200/70' :
+                          app.status === 'approved' ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/70' :
+                          app.status === 'rejected' ? 'bg-rose-50 text-rose-700 ring-1 ring-rose-200/70' :
+                          'bg-sky-50 text-sky-700 ring-1 ring-sky-200/70'
+                        }`}>
+                          {app.status}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 mb-4">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedFranchiseId((prev) =>
+                              prev === app.id ? null : app.id
+                            )
+                          }
+                          className="px-4 py-2.5 rounded-full bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition-colors shadow-sm">
+                          {expandedFranchiseId === app.id ? 'Hide Details' : 'View Details'}
+                        </button>
+                        <a
+                          href={`tel:${app.mobileNumber}`}
+                          className="px-4 py-2.5 bg-slate-100 text-slate-700 text-sm font-semibold rounded-full hover:bg-slate-200 transition-colors">
+                          Call
+                        </a>
+                        <a
+                          href={`mailto:${app.emailAddress}`}
+                          className="px-4 py-2.5 bg-slate-100 text-slate-700 text-sm font-semibold rounded-full hover:bg-slate-200 transition-colors">
+                          Email
+                        </a>
+                      </div>
+
+                      {expandedFranchiseId === app.id && (
+                        <div className="space-y-4 border-t border-slate-200 pt-5">
+                          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-2">
+                            <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-blue-50 to-white p-4 shadow-sm">
+                              <p className="text-[10px] font-black uppercase tracking-[0.3em] text-blue-600 mb-3">Contact</p>
+                              <div className="space-y-2.5 text-sm">
+                                <p><span className="font-semibold text-slate-700">Email:</span> {app.emailAddress}</p>
+                                <p><span className="font-semibold text-slate-700">Mobile:</span> {app.mobileNumber}</p>
+                                <p><span className="font-semibold text-slate-700">City:</span> {app.franchiseCity}</p>
+                                <p><span className="font-semibold text-slate-700">Area:</span> {app.franchiseArea}</p>
+                                <p><span className="font-semibold text-slate-700">Shop:</span> {app.shopAddress}</p>
+                              </div>
+                            </div>
+                            <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-emerald-50 to-white p-4 shadow-sm">
+                              <p className="text-[10px] font-black uppercase tracking-[0.3em] text-emerald-600 mb-3">Business</p>
+                              <div className="space-y-2.5 text-sm">
+                                <p><span className="font-semibold text-slate-700">Type:</span> {app.businessType}</p>
+                                <p><span className="font-semibold text-slate-700">Experience:</span> {app.experienceYears} years</p>
+                                <p><span className="font-semibold text-slate-700">Courier Experience:</span> {app.previousCourierExperience ? 'Yes' : 'No'}</p>
+                                <p><span className="font-semibold text-slate-700">Budget:</span> PKR {app.investmentBudget?.toLocaleString()}</p>
+                                <p><span className="font-semibold text-slate-700">Source:</span> {app.investmentSource || 'Not specified'}</p>
+                              </div>
+                            </div>
+                            <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-violet-50 to-white p-4 shadow-sm">
+                              <p className="text-[10px] font-black uppercase tracking-[0.3em] text-violet-600 mb-3">Operations</p>
+                              <div className="space-y-2.5 text-sm">
+                                <p><span className="font-semibold text-slate-700">Staff:</span> {app.staffCount}</p>
+                                <p><span className="font-semibold text-slate-700">Delivery Riders:</span> {app.deliveryRiders ? 'Available' : 'Not Available'}</p>
+                                <p><span className="font-semibold text-slate-700">Vehicles:</span> {app.vehiclesAvailable || 'None'}</p>
+                                <p><span className="font-semibold text-slate-700">Internet & Computer:</span> {app.internetComputer ? 'Available' : 'Not Available'}</p>
+                              </div>
+                            </div>
+                            <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-orange-50 to-white p-4 shadow-sm">
+                              <p className="text-[10px] font-black uppercase tracking-[0.3em] text-orange-600 mb-3">Additional</p>
+                              <div className="space-y-2.5 text-sm">
+                                <p><span className="font-semibold text-slate-700">Why Join:</span> {app.whyFranchise || 'Not provided'}</p>
+                                <p><span className="font-semibold text-slate-700">Start Date:</span> {app.startDate ? new Date(app.startDate).toLocaleDateString('en-PK', { year: 'numeric', month: 'long', day: 'numeric' }) : 'Not specified'}</p>
+                                <p><span className="font-semibold text-slate-700">Signature:</span> {app.signature || 'Not provided'}</p>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Actions */}
+                      <div className="flex flex-wrap gap-2 mt-5 pt-4 border-t border-slate-100">
+                        {app.status === 'pending' && (
+                          <>
+                            <button
+                              onClick={async () => {
+                                try {
+                                  await updateFranchiseStatus(app.id, 'approved');
+                                  alert('✅ Application approved successfully!');
+                                } catch (error) {
+                                  alert('❌ Failed to approve application');
+                                }
+                              }}
+                              className="px-4 py-2 bg-emerald-500 text-white text-sm font-bold rounded-lg hover:bg-emerald-600 transition-all"
+                            >
+                              ✓ Approve
+                            </button>
+                            <button
+                              onClick={async () => {
+                                try {
+                                  await updateFranchiseStatus(app.id, 'contacted');
+                                  alert('✅ Marked as contacted!');
+                                } catch (error) {
+                                  alert('❌ Failed to update status');
+                                }
+                              }}
+                              className="px-4 py-2 bg-blue-500 text-white text-sm font-bold rounded-lg hover:bg-blue-600 transition-all"
+                            >
+                              📞 Mark Contacted
+                            </button>
+                            <button
+                              onClick={async () => {
+                                if (confirm('Are you sure you want to reject this application?')) {
+                                  try {
+                                    await updateFranchiseStatus(app.id, 'rejected');
+                                    alert('✅ Application rejected');
+                                  } catch (error) {
+                                    alert('❌ Failed to reject application');
+                                  }
+                                }
+                              }}
+                              className="px-4 py-2 bg-rose-500 text-white text-sm font-bold rounded-lg hover:bg-rose-600 transition-all"
+                            >
+                              ✕ Reject
+                            </button>
+                          </>
+                        )}
+                        <a
+                          href={`tel:${app.mobileNumber}`}
+                          className="px-4 py-2 bg-slate-100 text-slate-700 text-sm font-bold rounded-lg hover:bg-slate-200 transition-all"
+                        >
+                          📱 Call
+                        </a>
+                        <a
+                          href={`mailto:${app.emailAddress}`}
+                          className="px-4 py-2 bg-slate-100 text-slate-700 text-sm font-bold rounded-lg hover:bg-slate-200 transition-all"
+                        >
+                          📧 Email
+                        </a>
+                      </div>
+
+                      {/* Timestamp */}
+                      <div className="mt-4 pt-4 border-t border-slate-200">
+                        <p className="text-xs text-slate-500">
+                          Applied: {new Date(app.createdAt).toLocaleDateString('en-PK', { 
+                            year: 'numeric', 
+                            month: 'long', 
+                            day: 'numeric' 
+                          })}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+
+                {franchiseApplications.filter((app) => {
+                  if (franchiseStatusFilter !== 'all' && app.status !== franchiseStatusFilter) return false;
+                  if (franchiseCityFilter !== 'all' && app.franchiseCity !== franchiseCityFilter) return false;
+                  if (franchiseQuery) {
+                    const q = franchiseQuery.toLowerCase();
+                    return (
+                      app.fullName.toLowerCase().includes(q) ||
+                      app.emailAddress.toLowerCase().includes(q) ||
+                      app.mobileNumber.includes(q) ||
+                      app.franchiseCity.toLowerCase().includes(q)
+                    );
+                  }
+                  return true;
+                }).length === 0 && (
+                  <div className="text-center py-16">
+                    <Building2 className="h-16 w-16 text-slate-300 mx-auto mb-4" />
+                    <p className="text-lg font-bold text-slate-600">No franchise applications found</p>
+                    <p className="text-sm text-slate-500 mt-2">Applications will appear here when users submit the form</p>
+                  </div>
+                )}
+              </div>
+            </>
           ) : (
             <>
               <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
@@ -5159,7 +6519,7 @@ export function Admin() {
                         ? 'bg-slate-900 text-white'
                         : 'text-slate-600 hover:bg-slate-100'
                     }`}>
-                    COD Slips ({bookings.filter((booking) => isCodBooking(booking)).length})
+                    COD Slips ({bookingData.filter((booking) => isCodBookingVisible(booking)).length})
                   </button>
                   <button
                     onClick={() => setSlipTab('non-cod')}
@@ -5168,7 +6528,7 @@ export function Admin() {
                         ? 'bg-slate-900 text-white'
                         : 'text-slate-600 hover:bg-slate-100'
                     }`}>
-                    Non COD Slips ({bookings.filter((booking) => isNonCodBooking(booking)).length})
+                    Non COD Slips ({bookingData.filter((booking) => isNonCodBooking(booking)).length})
                   </button>
                 </div>
               </div>
@@ -5194,113 +6554,72 @@ export function Admin() {
                 </div>
               )}
 
-              <section className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
-                {slipFiltered.map((booking) => {
-                  const statusConfig =
-                    STATUS_OPTIONS.find((s) => s.key === booking.status) ??
-                    STATUS_OPTIONS[0];
-                  const isCod = isCodBooking(booking);
-                  return (
-                    <div
-                      key={booking.trackingId}
-                      className="rounded-3xl bg-white border border-slate-200 p-6 shadow-sm transition hover:shadow-xl hover:-translate-y-1 space-y-4">
-                      <div className="flex items-start justify-between gap-4">
-                        <div>
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Tracking ID
-                          </p>
-                          <p className="text-lg font-semibold text-slate-900 mt-2 break-words">
-                            {booking.trackingId}
-                          </p>
-                          <p className="text-xs text-slate-500 mt-1">
-                            {booking.senderCity} → {booking.receiverCity}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {isCod ? 'COD' : 'Non COD'} •{' '}
-                            {formatDate(booking.createdAt)} {formatTime(booking.createdAt)}
-                          </p>
+              <div className="grid gap-6">
+                {filteredComplaints.map((complaint) => (
+                  <div 
+                    key={complaint.id}
+                    className="group relative overflow-hidden rounded-[2.5rem] bg-white border border-slate-200 shadow-sm p-8 transition-all duration-500 hover:shadow-2xl hover:-translate-y-1"
+                  >
+                    <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-6">
+                      <div className="flex-1 space-y-4">
+                        <div className="flex items-center gap-3">
+                          <div className="h-12 w-12 rounded-2xl bg-slate-100 flex items-center justify-center text-slate-400 group-hover:bg-rose-100 group-hover:text-rose-600 transition-colors duration-300">
+                            <MessageSquare className="h-6 w-6" />
+                          </div>
+                          <div>
+                            <p className="text-[10px] font-black uppercase tracking-[0.4em] text-rose-500">New Complaint</p>
+                            <h3 className="text-xl font-black text-slate-900 tracking-tight">{complaint.subject}</h3>
+                          </div>
                         </div>
-                        <span
-                          className={`px-3 py-1 rounded-full text-xs font-semibold tracking-wide ${statusConfig.badge}`}>
-                          {statusConfig.label}
+                        
+                        <div className="p-6 rounded-[1.5rem] bg-slate-50 border border-slate-100">
+                          <p className="text-sm font-medium text-slate-700 leading-relaxed italic">"{complaint.message}"</p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-4">
+                          <div className="flex items-center gap-2">
+                            <div className="h-8 w-8 rounded-full bg-blue-100 flex items-center justify-center text-blue-600">
+                              <Building2 className="h-4 w-4" />
+                            </div>
+                            <span className="text-sm font-black text-slate-800">{complaint.companyName}</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <div className="h-8 w-8 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
+                              <Mail className="h-4 w-4" />
+                            </div>
+                            <span className="text-sm font-bold text-slate-500">{complaint.email}</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <div className="h-8 w-8 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
+                              <Clock className="h-4 w-4" />
+                            </div>
+                            <span className="text-xs font-bold text-slate-400">{formatDate(complaint.createdAt)}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-row md:flex-col items-center gap-3">
+                        <button
+                          onClick={() => {
+                            setActivePanel('cod');
+                            setSelectedAccountId(complaint.accountId || null);
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}
+                          className="flex-1 md:w-40 px-6 py-4 rounded-2xl bg-slate-900 text-white text-[11px] font-black uppercase tracking-[0.2em] shadow-lg shadow-slate-900/20 hover:bg-slate-800 transition-all active:scale-95">
+                          View Merchant
+                        </button>
+                        <span className={`px-6 py-4 rounded-2xl text-[11px] font-black uppercase tracking-widest text-center min-w-[120px] ${
+                          complaint.priority === 'high' ? 'bg-rose-100 text-rose-600' : 
+                          complaint.priority === 'medium' ? 'bg-amber-100 text-amber-600' : 
+                          'bg-emerald-100 text-emerald-600'
+                        }`}>
+                          {complaint.priority} Priority
                         </span>
                       </div>
-
-                      <div className="grid gap-3 md:grid-cols-2 text-sm">
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Sender
-                          </p>
-                          <p className="text-sm font-semibold text-slate-900 mt-2">
-                            {booking.senderName || '-'}
-                          </p>
-                          {isCod && (
-                            <p className="text-xs text-emerald-700 mt-1">
-                              Shipper (COD): {booking.merchantName || booking.merchantEmail || booking.merchantId || '-'}
-                            </p>
-                          )}
-                          <p className="text-xs text-slate-500">
-                            {booking.senderPhone || '-'}
-                          </p>
-                        </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Receiver
-                          </p>
-                          <p className="text-sm font-semibold text-slate-900 mt-2">
-                            {booking.receiverName || '-'}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {booking.receiverPhone || '-'}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="grid gap-3 grid-cols-1 sm:grid-cols-2 text-sm">
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Item Detail
-                          </p>
-                          <p className="text-sm font-semibold text-slate-900 mt-2">
-                            {booking.itemDetail || '-'}
-                          </p>
-                        </div>
-                        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
-                          <p className="text-xs uppercase tracking-[0.2em] text-slate-400">
-                            Pieces
-                          </p>
-                          <p className="text-sm font-semibold text-slate-900 mt-2">
-                            {booking.pieces ?? 1}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="grid w-full grid-cols-1 gap-2 sm:flex sm:flex-wrap sm:items-center">
-                        <button
-                          onClick={() => handlePrintSlip(booking)}
-                          className="w-full sm:w-auto px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 text-slate-700 hover:bg-slate-50">
-                          Print Slip
-                        </button>
-                        <button
-                          onClick={() => handleDownloadSlip(booking)}
-                          className="w-full sm:w-auto px-3 py-2 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800">
-                          Download Slip
-                        </button>
-                        {booking.merchantId && isCod && (
-                          <button
-                            onClick={() => {
-                              setActivePanel('cod');
-                              setSelectedAccountId(booking.merchantId || null);
-                            }}
-                            className="w-full sm:w-auto px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-500 text-white hover:bg-emerald-600">
-                            Open Merchant
-                          </button>
-                        )}
-                      </div>
                     </div>
-                  );
-                })}
-              </section>
+                  </div>
+                ))}
+              </div>
             </>
           )}
         </main>
